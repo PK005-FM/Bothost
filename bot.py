@@ -1,34 +1,33 @@
 #!/usr/bin/env python3
 """
-⚡ PYTHON CLOUD HOST V3 — Premium Flask + Telegram bot hosting platform.
+⚡ PYTHON CLOUD HOST V4 — Commercial Flask + Telegram Bot Hosting Platform.
 Owner: @PKFM005
 
-V3: File Upload Approval System + Admin Control Panel.
-
-⚠ TERMUX REALITY:
-  • Docker is NOT available on stock Termux.
-  • Per-project isolation = Python venvs + process groups + directory sandbox.
-    This is PERSONAL-HOST-GRADE, not multi-tenant secure. Do NOT host strangers' code.
-  • Uploaded Python files are executable. Admin approval is a REVIEW WORKFLOW,
-    not a security sandbox. For real isolation, deploy on Linux with Docker.
+V4 Upgrades:
+  • Commercial Subscription Plans (1M ₹50, 2M ₹99, 3M ₹139) + Payment Requests + Auto-Expiry.
+  • Auto Package Installer on Upload/Approval (OCR, CV2, Pyrogram, Telebot, etc.).
+  • Full File Explorer + In-Browser Code Editor + Live Process CPU/RAM Monitor.
+  • Complete ZIP Backup (DB + All Customer Projects) + Telegram Auto-Send & Restore.
+  • Full Telegram /admin Inline Control Panel (Approvals, Plans, Bots, Backup, Broadcast, Toggles).
+  • Basic Security Code Scanner before running user scripts.
 
 Run:
-    pip install flask python-telegram-bot psutil
-    BOT_TOKEN=... OWNER_ID=... OWNER_USERNAME=tusar python app.py
+    pip install -r requirements.txt
+    BOT_TOKEN=xxx OWNER_ID=123456 OWNER_USERNAME=PKFM005 python flashweb.py
 """
 
 import os, sys, re, ast, io, json, time, uuid, signal, shutil, sqlite3, subprocess
-import threading, zipfile, asyncio, logging, secrets, hashlib, traceback
+import threading, zipfile, asyncio, secrets, traceback
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from contextlib import contextmanager
 
 from flask import (Flask, request, session, g, redirect, url_for, jsonify,
-                   render_template_string, send_file, abort, Response, stream_with_context)
+                   send_file, abort, Response, stream_with_context)
 from werkzeug.security import generate_password_hash, check_password_hash
 
-# ── Optional: Telegram ────────────────────────────────────────────────────────
+# ── Optional: Telegram & Psutil ───────────────────────────────────────────────
 try:
     from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
     from telegram.ext import (ApplicationBuilder, CommandHandler, CallbackQueryHandler,
@@ -60,12 +59,13 @@ SECRET_FILE  = DATA_DIR / "secret.key"
 for d in (DATA_DIR, PROJECTS_DIR, VENVS_DIR, LOGS_DIR, BACKUPS_DIR, UPLOADS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
-HOST          = os.environ.get("PCH_HOST", "0.0.0.0")
-PORT          = int(os.environ.get("PCH_PORT", "5000"))
-OWNER_USER    = os.environ.get("OWNER_USERNAME", "FLASH_OWERR")
-BOT_TOKEN     = os.environ.get("BOT_TOKEN", "")
-OWNER_ID      = os.environ.get("OWNER_ID", "")
-MAX_UPLOAD_MB = 50
+HOST           = os.environ.get("PCH_HOST", "0.0.0.0")
+PORT           = int(os.environ.get("PCH_PORT", "5000"))
+OWNER_USER     = os.environ.get("OWNER_USERNAME", "PKFM005")
+BOT_TOKEN      = os.environ.get("BOT_TOKEN", "")
+OWNER_ID       = os.environ.get("OWNER_ID", "")
+UPI_ID         = os.environ.get("UPI_ID", "pkfm005@upi")
+MAX_UPLOAD_MB  = 50
 MAX_EXTRACT_MB = 200
 MAX_FILES_ZIP  = 500
 PIP_TIMEOUT    = 300
@@ -95,6 +95,8 @@ STDLIB = set(sys.builtin_module_names) | {
 IMPORT_TO_PIP = {
     "telebot":"pyTelegramBotAPI","telegram":"python-telegram-bot","pyrogram":"Pyrogram",
     "tgcrypto":"TgCrypto","PIL":"Pillow","cv2":"opencv-python-headless",
+    "pytesseract":"pytesseract","easyocr":"easyocr","paddleocr":"paddleocr",
+    "pdf2image":"pdf2image","gtts":"gTTS","speech_recognition":"SpeechRecognition",
     "bs4":"beautifulsoup4","requests_html":"requests-html","selenium":"selenium",
     "yaml":"PyYAML","dotenv":"python-dotenv","toml":"toml","Crypto":"pycryptodome",
     "Cryptodome":"pycryptodomex","jwt":"PyJWT","nacl":"PyNaCl",
@@ -115,8 +117,17 @@ IMPORT_TO_PIP = {
     "nanoid":"nanoid","psutil":"psutil","requests":"requests",
 }
 
+DANGEROUS_PATTERNS = [
+    r"rm\s+-rf\s+/", r"pch_data", r"pch\.db", r"secret\.key",
+    r"os\.environ\s*\[\s*['\"](BOT_TOKEN|OWNER_ID|SECRET_KEY)['\"]\s*\]",
+    r"shutil\.rmtree\s*\(\s*['\"]/['\"]",
+]
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def now_dt():
+    return datetime.now(timezone.utc)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -132,9 +143,30 @@ CREATE TABLE IF NOT EXISTS users(
   is_admin INTEGER DEFAULT 0,
   suspended INTEGER DEFAULT 0,
   plan TEXT DEFAULT 'free',
-  max_projects INTEGER DEFAULT 10,
+  plan_expires_at TEXT,
+  max_projects INTEGER DEFAULT 1,
   created_at TEXT NOT NULL,
   last_login TEXT
+);
+CREATE TABLE IF NOT EXISTS plans(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL,
+  days INTEGER NOT NULL,
+  price_inr INTEGER NOT NULL,
+  max_projects INTEGER NOT NULL,
+  auto_restart INTEGER DEFAULT 1,
+  active INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS payment_requests(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  plan_code TEXT NOT NULL,
+  amount_inr INTEGER NOT NULL,
+  utr_ref TEXT NOT NULL,
+  status TEXT DEFAULT 'pending',
+  reviewed_by INTEGER,
+  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS projects(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -146,10 +178,20 @@ CREATE TABLE IF NOT EXISTS projects(
   status TEXT DEFAULT 'stopped',
   pid INTEGER,
   exit_code INTEGER,
-  auto_restart INTEGER DEFAULT 0,
+  auto_restart INTEGER DEFAULT 1,
   last_error TEXT,
   started_at TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  approval_status TEXT DEFAULT 'pending',
+  reviewed_by INTEGER,
+  reviewed_at TEXT,
+  review_notes TEXT,
+  rejection_reason TEXT,
+  original_filename TEXT,
+  upload_size INTEGER DEFAULT 0,
+  submitted_at TEXT,
+  file_ext TEXT,
+  pkg_status TEXT DEFAULT 'pending'
 );
 CREATE TABLE IF NOT EXISTS project_packages(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -209,50 +251,51 @@ CREATE TABLE IF NOT EXISTS approval_history(
   notes TEXT,
   created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS upload_limits(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  upload_count INTEGER DEFAULT 0,
-  window_start TEXT,
-  UNIQUE(user_id)
-);
 CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id);
 CREATE INDEX IF NOT EXISTS idx_logs_proj ON deployment_logs(project_id);
 CREATE INDEX IF NOT EXISTS idx_envs_proj ON env_vars(project_id);
-CREATE INDEX IF NOT EXISTS idx_appr_proj ON approval_history(project_id);
 """
 
-V3_PROJECT_COLUMNS = [
-    ("approval_status",   "TEXT DEFAULT 'pending'"),
-    ("reviewed_by",       "INTEGER"),
-    ("reviewed_at",       "TEXT"),
-    ("review_notes",      "TEXT"),
-    ("rejection_reason",  "TEXT"),
-    ("original_filename", "TEXT"),
-    ("upload_size",       "INTEGER DEFAULT 0"),
-    ("submitted_at",      "TEXT"),
-    ("file_ext",          "TEXT"),
+MIGRATION_COLS = [
+    ("users", "plan_expires_at", "TEXT"),
+    ("projects", "approval_status", "TEXT DEFAULT 'pending'"),
+    ("projects", "reviewed_by", "INTEGER"),
+    ("projects", "reviewed_at", "TEXT"),
+    ("projects", "review_notes", "TEXT"),
+    ("projects", "rejection_reason", "TEXT"),
+    ("projects", "original_filename", "TEXT"),
+    ("projects", "upload_size", "INTEGER DEFAULT 0"),
+    ("projects", "submitted_at", "TEXT"),
+    ("projects", "file_ext", "TEXT"),
+    ("projects", "pkg_status", "TEXT DEFAULT 'pending'"),
+]
+
+DEFAULT_PLANS = [
+    ("free", "Free Trial", 7, 0, 1, 0),
+    ("1m", "1 Month Starter", 30, 50, 2, 1),
+    ("2m", "2 Months Pro", 60, 99, 5, 1),
+    ("3m", "3 Months Ultra", 90, 139, 10, 1),
 ]
 
 DEFAULT_SETTINGS = {
-    "site_name": "Python Cloud Host",
-    "tagline": "Upload your bot. Deploy in seconds. Stay online.",
-    "owner": "@tusar",
+    "site_name": "PK Python Cloud Host",
+    "tagline": "Upload your bot. Auto-install packages. Stay online 24/7.",
+    "owner": f"@{OWNER_USER}",
+    "upi_id": UPI_ID,
     "announcement": "",
     "maintenance": "0",
-    "file_forwarding": "0",
-    "upload_system_enabled":        "1",
-    "new_user_upload_enabled":      "1",
+    "upload_system_enabled": "1",
+    "new_user_upload_enabled": "1",
     "existing_user_upload_enabled": "1",
-    "approval_required":            "1",
-    "auto_approval_enabled":        "0",
-    "manual_approval_enabled":      "1",
-    "python_upload_enabled":        "1",
-    "zip_upload_enabled":           "1",
-    "max_upload_mb":                "50",
-    "max_projects_per_user":        "10",
-    "pending_submission_limit":     "3",
-    "require_approval_for_deploy":  "1",
+    "approval_required": "1",
+    "auto_approval_enabled": "0",
+    "manual_approval_enabled": "1",
+    "python_upload_enabled": "1",
+    "zip_upload_enabled": "1",
+    "auto_install_packages": "1",
+    "max_upload_mb": "50",
+    "max_projects_per_user": "10",
+    "pending_submission_limit": "3",
 }
 
 
@@ -281,47 +324,34 @@ def _column_exists(cur, table, col):
 
 
 def migrate_db():
-    """Idempotent migration — safe to run every boot."""
     conn = db_conn()
     try:
         cur = conn.cursor()
         cur.executescript(SCHEMA_BASE)
-        added = []
-        for col, decl in V3_PROJECT_COLUMNS:
-            if not _column_exists(cur, "projects", col):
-                cur.execute(f"ALTER TABLE projects ADD COLUMN {col} {decl}")
-                added.append(col)
-        cur.execute("UPDATE projects SET approval_status='approved' WHERE approval_status IS NULL")
+        for table, col, decl in MIGRATION_COLS:
+            if not _column_exists(cur, table, col):
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        for code, name, days, price, max_p, ar in DEFAULT_PLANS:
+            cur.execute(
+                "INSERT OR IGNORE INTO plans(code,name,days,price_inr,max_projects,auto_restart) "
+                "VALUES(?,?,?,?,?,?)", (code, name, days, price, max_p, ar))
         for k, v in DEFAULT_SETTINGS.items():
             cur.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
         conn.commit()
-        if added:
-            print(f"[migrate] added columns: {', '.join(added)}")
-        print(f"[migrate] schema ok")
+        print("[migrate] V4 schema ready")
     finally:
         conn.close()
 
 
 def ensure_owner_is_admin():
-    """
-    Guarantee that OWNER_USERNAME always has admin rights.
-    Called on every boot. If the user exists but is_admin=0, promote them.
-    """
     try:
         with db_ctx() as c:
-            row = c.execute(
-                "SELECT id, is_admin FROM users WHERE LOWER(username)=LOWER(?)",
-                (OWNER_USER,)).fetchone()
-            if row is None:
-                print(f"[bootstrap] owner {OWNER_USER!r} not registered yet — will be auto-promoted on first registration")
-                return
-            if not row["is_admin"]:
-                c.execute("UPDATE users SET is_admin=1 WHERE id=?", (row["id"],))
-                print(f"[bootstrap] ✅ promoted {OWNER_USER!r} (id={row['id']}) to admin")
-            else:
-                print(f"[bootstrap] ✅ {OWNER_USER!r} is already admin")
+            row = c.execute("SELECT id, is_admin FROM users WHERE LOWER(username)=LOWER(?)",
+                            (OWNER_USER,)).fetchone()
+            if row and not row["is_admin"]:
+                c.execute("UPDATE users SET is_admin=1, plan='3m', max_projects=50 WHERE id=?", (row["id"],))
     except Exception as e:
-        print(f"[bootstrap] ensure_owner_is_admin failed: {e}")
+        print(f"[bootstrap] {e}")
 
 
 def get_db():
@@ -340,25 +370,24 @@ def get_setting(key, default=None):
     return row["value"] if row else (default if default is not None else DEFAULT_SETTINGS.get(key))
 
 
-def setting_bool(key, default=False):
-    v = get_setting(key)
-    return str(v) in ("1", "true", "True", "on", "yes")
+def setting_bool(key):
+    return str(get_setting(key)) in ("1", "true", "True", "on", "yes")
 
 
 def upload_config():
     cfg = {
-        "upload_enabled":          setting_bool("upload_system_enabled"),
-        "new_user_upload":         setting_bool("new_user_upload_enabled"),
-        "existing_user_upload":    setting_bool("existing_user_upload_enabled"),
-        "approval_required":       setting_bool("approval_required"),
-        "auto_approval":           setting_bool("auto_approval_enabled"),
-        "manual_approval":         setting_bool("manual_approval_enabled"),
-        "python_enabled":          setting_bool("python_upload_enabled"),
-        "zip_enabled":             setting_bool("zip_upload_enabled"),
-        "max_upload_mb":           int(get_setting("max_upload_mb") or 50),
-        "max_projects":            int(get_setting("max_projects_per_user") or 10),
-        "pending_limit":           int(get_setting("pending_submission_limit") or 3),
-        "require_approval_deploy": setting_bool("require_approval_for_deploy"),
+        "upload_enabled":       setting_bool("upload_system_enabled"),
+        "new_user_upload":      setting_bool("new_user_upload_enabled"),
+        "existing_user_upload": setting_bool("existing_user_upload_enabled"),
+        "approval_required":    setting_bool("approval_required"),
+        "auto_approval":        setting_bool("auto_approval_enabled"),
+        "manual_approval":      setting_bool("manual_approval_enabled"),
+        "python_enabled":       setting_bool("python_upload_enabled"),
+        "zip_enabled":          setting_bool("zip_upload_enabled"),
+        "auto_install":         setting_bool("auto_install_packages"),
+        "max_upload_mb":        int(get_setting("max_upload_mb") or 50),
+        "max_projects":         int(get_setting("max_projects_per_user") or 10),
+        "pending_limit":        int(get_setting("pending_submission_limit") or 3),
     }
     if not cfg["approval_required"]:
         cfg["effective_mode"] = "auto"
@@ -371,12 +400,53 @@ def upload_config():
     return cfg
 
 
+def is_user_plan_active(user_row):
+    if user_row["is_admin"]:
+        return True
+    exp = user_row["plan_expires_at"]
+    if not exp:
+        return user_row["plan"] == "free"
+    try:
+        dt = datetime.fromisoformat(exp)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt > now_dt()
+    except Exception:
+        return False
+
+
+def activate_user_plan(user_id, plan_code, cursor=None):
+    def _run(c):
+        plan = c.execute("SELECT * FROM plans WHERE code=?", (plan_code,)).fetchone()
+        if not plan:
+            raise ValueError("Invalid plan")
+        u = c.execute("SELECT plan_expires_at FROM users WHERE id=?", (user_id,)).fetchone()
+        base = now_dt()
+        if u and u["plan_expires_at"]:
+            try:
+                old = datetime.fromisoformat(u["plan_expires_at"])
+                if old.tzinfo is None: old = old.replace(tzinfo=timezone.utc)
+                if old > base: base = old
+            except Exception:
+                pass
+        new_exp = (base + timedelta(days=plan["days"])).isoformat(timespec="seconds")
+        c.execute("UPDATE users SET plan=?, plan_expires_at=?, max_projects=? WHERE id=?",
+                  (plan["code"], new_exp, plan["max_projects"], user_id))
+        c.execute("UPDATE projects SET auto_restart=? WHERE user_id=?",
+                  (plan["auto_restart"], user_id))
+        return new_exp, plan["name"]
+
+    if cursor is not None:
+        return _run(cursor)
+    with db_ctx() as c:
+        return _run(c)
+
+
 def log_admin_action(admin_id, action, target=None, cursor=None):
     sql = "INSERT INTO admin_logs(admin_id,action,target,created_at) VALUES(?,?,?,?)"
     args = (admin_id, action, str(target) if target is not None else None, now_iso())
     if cursor is not None:
-        cursor.execute(sql, args)
-        return
+        cursor.execute(sql, args); return
     with db_ctx() as c:
         c.execute(sql, args)
 
@@ -386,14 +456,13 @@ def log_approval(project_id, admin_id, old_status, new_status, notes=None, curso
            "VALUES(?,?,?,?,?,?)")
     args = (project_id, admin_id, old_status, new_status, notes, now_iso())
     if cursor is not None:
-        cursor.execute(sql, args)
-        return
+        cursor.execute(sql, args); return
     with db_ctx() as c:
         c.execute(sql, args)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# PROCESS MANAGER
+# PROCESS MANAGER + AUTO PACKAGE INSTALLER
 # ─────────────────────────────────────────────────────────────────────────────
 class ProcessManager:
     def __init__(self):
@@ -402,24 +471,82 @@ class ProcessManager:
 
     def venv_python(self, project_id):
         venv = VENVS_DIR / f"proj_{project_id}"
-        if sys.platform == "win32":
-            p = venv / "Scripts" / "python.exe"
-        else:
-            p = venv / "bin" / "python"
+        p = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
         return p if p.exists() else None
 
     def ensure_venv(self, project_id):
         venv = VENVS_DIR / f"proj_{project_id}"
         if (venv / "bin" / "python").exists() or (venv / "Scripts" / "python.exe").exists():
             return venv
-        try:
-            subprocess.run([sys.executable, "-m", "venv", str(venv)],
-                          check=True, capture_output=True, timeout=VENV_TIMEOUT)
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"venv creation failed: {e.stderr.decode(errors='replace')[:300]}")
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("venv creation timed out")
+        subprocess.run([sys.executable, "-m", "venv", str(venv)],
+                       check=True, capture_output=True, timeout=VENV_TIMEOUT)
         return venv
+
+    def auto_install_background(self, project_id):
+        def _worker():
+            try:
+                with db_ctx() as c:
+                    c.execute("UPDATE projects SET pkg_status='installing' WHERE id=?", (project_id,))
+                    rows = c.execute("SELECT id, package FROM project_packages WHERE project_id=? AND installed=0",
+                                     (project_id,)).fetchall()
+                log_dir = LOGS_DIR / f"proj_{project_id}"
+                log_dir.mkdir(exist_ok=True)
+                with open(log_dir / "stdout.log", "a", encoding="utf-8") as out:
+                    out.write(f"\n═══ AUTO-INSTALL PACKAGES {now_iso()} ═══\n")
+                    self.ensure_venv(project_id)
+                    py = self.venv_python(project_id)
+                    if not rows:
+                        out.write("No external packages needed.\n")
+                        with db_ctx() as c:
+                            c.execute("UPDATE projects SET pkg_status='ready' WHERE id=?", (project_id,))
+                        return
+                    pkgs = [r["package"] for r in rows]
+                    out.write(f"Installing: {', '.join(pkgs)}\n")
+                    out.flush()
+                    proc = subprocess.Popen(
+                        [str(py), "-m", "pip", "install", "--no-input", "--disable-pip-version-check"] + pkgs,
+                        stdout=out, stderr=subprocess.STDOUT, text=True,
+                        env={**os.environ, "PIP_NO_CACHE_DIR": "1"}
+                    )
+                    rc = proc.wait(timeout=PIP_TIMEOUT)
+                    ok = (rc == 0)
+                    out.write(f"═══ INSTALL {'SUCCESS' if ok else 'FAILED'} ═══\n")
+                with db_ctx() as c:
+                    if ok:
+                        for r in rows:
+                            c.execute("UPDATE project_packages SET installed=1, installed_at=? WHERE id=?",
+                                      (now_iso(), r["id"]))
+                        c.execute("UPDATE projects SET pkg_status='ready' WHERE id=?", (project_id,))
+                    else:
+                        c.execute("UPDATE projects SET pkg_status='failed' WHERE id=?", (project_id,))
+            except Exception as e:
+                with db_ctx() as c:
+                    c.execute("UPDATE projects SET pkg_status='failed', last_error=? WHERE id=?",
+                              (f"Auto-install error: {e}"[:250], project_id))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def stats(self, project_id):
+        with self.lock:
+            p = self.procs.get(project_id)
+            if not p or p.poll() is not None:
+                return {"alive": False, "cpu": 0.0, "ram_mb": 0.0, "uptime": "—"}
+            cpu = ram_mb = 0.0
+            uptime = "running"
+            if PSUTIL:
+                try:
+                    ps = psutil.Process(p.pid)
+                    cpu = ps.cpu_percent(interval=0.05)
+                    ram_mb = ps.memory_info().rss / (1024 * 1024)
+                    for child in ps.children(recursive=True):
+                        ram_mb += child.memory_info().rss / (1024 * 1024)
+                    secs = int(time.time() - ps.create_time())
+                    h, rem = divmod(secs, 3600)
+                    m, s = divmod(rem, 60)
+                    uptime = f"{h}h {m}m {s}s"
+                except Exception:
+                    pass
+            return {"alive": True, "cpu": round(cpu, 1), "ram_mb": round(ram_mb, 1), "uptime": uptime}
 
     def start(self, project_id, cwd, entry_point, env_vars):
         with self.lock:
@@ -431,7 +558,8 @@ class ProcessManager:
                 raise RuntimeError(f"Entry point '{entry_point}' not found")
             py = self.venv_python(project_id)
             if not py:
-                raise RuntimeError("Project venv missing. Install packages first.")
+                self.ensure_venv(project_id)
+                py = self.venv_python(project_id)
             env = os.environ.copy()
             env.update(env_vars)
             env["PYTHONUNBUFFERED"] = "1"
@@ -446,13 +574,10 @@ class ProcessManager:
             ts = f"\n═══ START {now_iso()} ═══\n"
             out.write(ts); out.flush(); err.write(ts); err.flush()
             kwargs = dict(cwd=str(cwd), env=env, stdout=out, stderr=err,
-                         stdin=subprocess.DEVNULL, bufsize=1)
+                          stdin=subprocess.DEVNULL, bufsize=1)
             if sys.platform != "win32":
                 kwargs["start_new_session"] = True
-            try:
-                proc = subprocess.Popen([str(py), "-u", str(entry)], **kwargs)
-            except Exception as e:
-                raise RuntimeError(f"Spawn failed: {e}")
+            proc = subprocess.Popen([str(py), "-u", str(entry)], **kwargs)
             self.procs[project_id] = proc
             threading.Thread(target=self._monitor, args=(project_id, proc), daemon=True).start()
             return proc
@@ -475,12 +600,13 @@ class ProcessManager:
                 del self.procs[project_id]
         try:
             with db_ctx() as c:
-                row = c.execute("SELECT auto_restart, approval_status FROM projects WHERE id=?",
+                row = c.execute("SELECT auto_restart, approval_status, user_id FROM projects WHERE id=?",
                                 (project_id,)).fetchone()
                 status = "crashed" if rc != 0 else "stopped"
                 c.execute("UPDATE projects SET status=?, pid=NULL, exit_code=?, last_error=? WHERE id=?",
-                         (status, rc, f"exit code {rc}" if rc else None, project_id))
-            if rc != 0 and row and row["auto_restart"] and row["approval_status"] == "approved":
+                          (status, rc, f"exit code {rc}" if rc else None, project_id))
+                u = c.execute("SELECT * FROM users WHERE id=?", (row["user_id"],)).fetchone() if row else None
+            if rc != 0 and row and row["auto_restart"] and row["approval_status"] == "approved" and u and is_user_plan_active(u):
                 threading.Timer(5.0, self._try_restart, args=(project_id,)).start()
         except Exception as e:
             print(f"[monitor] {e}")
@@ -489,20 +615,19 @@ class ProcessManager:
         try:
             with db_ctx() as c:
                 p = c.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
-                if not p: return
-                if p["approval_status"] != "approved":
-                    print(f"[auto-restart] project {project_id} not approved, skipping")
-                    return
+                if not p or p["approval_status"] != "approved": return
+                u = c.execute("SELECT * FROM users WHERE id=?", (p["user_id"],)).fetchone()
+                if not u or not is_user_plan_active(u): return
                 envs = {r["key"]: r["value"] for r in
-                       c.execute("SELECT key,value FROM env_vars WHERE project_id=?", (project_id,))}
-            self.start(project_id, p["directory"], p["entry_point"], envs)
+                        c.execute("SELECT key,value FROM env_vars WHERE project_id=?", (project_id,))}
+            proc = self.start(project_id, p["directory"], p["entry_point"], envs)
             with db_ctx() as c:
-                c.execute("UPDATE projects SET status='running', started_at=?, last_error=NULL WHERE id=?",
-                         (now_iso(), project_id))
+                c.execute("UPDATE projects SET status='running', pid=?, started_at=?, last_error=NULL WHERE id=?",
+                          (proc.pid, now_iso(), project_id))
         except Exception as e:
             with db_ctx() as c:
                 c.execute("UPDATE projects SET status='failed', last_error=? WHERE id=?",
-                         (str(e), project_id))
+                          (str(e)[:250], project_id))
 
     def stop(self, project_id, force=False):
         with self.lock:
@@ -544,7 +669,7 @@ manager = ProcessManager()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# HELPERS: ZIP extraction + import detection
+# HELPERS: ZIP Extraction, Security Scan, Import Detection, Full Backup
 # ─────────────────────────────────────────────────────────────────────────────
 def safe_extract_zip(zip_path, dest):
     dest = Path(dest).resolve()
@@ -573,6 +698,16 @@ def safe_extract_zip(zip_path, dest):
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, open(target, "wb") as out:
                 shutil.copyfileobj(src, out)
+
+
+def scan_dangerous_code(project_dir):
+    warnings = []
+    for py in Path(project_dir).rglob("*.py"):
+        txt = py.read_text(encoding="utf-8", errors="replace")
+        for pat in DANGEROUS_PATTERNS:
+            if re.search(pat, txt):
+                warnings.append(f"{py.name}: matched '{pat}'")
+    return warnings
 
 
 def detect_imports(project_dir):
@@ -619,144 +754,377 @@ def detect_entry(project_dir):
     if len(subs) == 1:
         for c in candidates:
             if (subs[0] / c).exists(): return f"{subs[0].name}/{c}"
+    py_files = list(root.glob("*.py"))
+    if len(py_files) == 1:
+        return py_files[0].name
     return None
 
 
+def create_full_backup_zip():
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    zip_path = BACKUPS_DIR / f"full_backup_{ts}.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        if DB_PATH.exists():
+            zf.write(DB_PATH, "pch.db")
+        if PROJECTS_DIR.exists():
+            for f in PROJECTS_DIR.rglob("*"):
+                if f.is_file() and "__pycache__" not in f.parts:
+                    zf.write(f, Path("projects") / f.relative_to(PROJECTS_DIR))
+    backups = sorted(BACKUPS_DIR.glob("full_backup_*.zip"), key=lambda x: x.stat().st_mtime)
+    while len(backups) > 7:
+        backups.pop(0).unlink(missing_ok=True)
+    return zip_path
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# TELEGRAM BOT
+# TELEGRAM BOT (Full Admin Control Panel + Notifications)
 # ─────────────────────────────────────────────────────────────────────────────
 tg_app = None
 _tg_loop = None
-_BLOCKED_CHATS = set()
-_BLOCKED_LOCK = threading.Lock()
+_ADMIN_STATE = {}  # chat_id -> {"action": "broadcast" | "activate_plan", ...}
 
 
-def _reply_target(update):
-    """Works for /commands (update.message) AND inline buttons (update.callback_query.message)."""
-    if update.message is not None:
-        return update.message
-    cq = getattr(update, "callback_query", None)
-    if cq is not None and getattr(cq, "message", None) is not None:
-        return cq.message
-    return None
+def _is_tg_admin(tid):
+    if str(tid) == str(OWNER_ID):
+        return True
+    with db_ctx() as c:
+        r = c.execute("SELECT is_admin FROM users WHERE telegram_id=?", (str(tid),)).fetchone()
+        return bool(r and r["is_admin"])
+
+
+def _admin_menu_kb():
+    with db_ctx() as c:
+        pend = c.execute("SELECT COUNT(*) c FROM projects WHERE approval_status='pending'").fetchone()["c"]
+        pay_pend = c.execute("SELECT COUNT(*) c FROM payment_requests WHERE status='pending'").fetchone()["c"]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🟡 Pending Bots ({pend})", callback_data="adm_pending"),
+         InlineKeyboardButton(f"💳 Payments ({pay_pend})", callback_data="adm_payments")],
+        [InlineKeyboardButton("🤖 Running Bots", callback_data="adm_running"),
+         InlineKeyboardButton("👥 Users & Plans", callback_data="adm_users")],
+        [InlineKeyboardButton("📦 Full Backup Now", callback_data="adm_backup"),
+         InlineKeyboardButton("📢 Broadcast", callback_data="adm_broadcast")],
+        [InlineKeyboardButton("⚙️ Quick Toggles", callback_data="adm_settings"),
+         InlineKeyboardButton("🔄 Refresh Stats", callback_data="adm_home")],
+    ])
+
+
+def _admin_stats_text():
+    with db_ctx() as c:
+        u = c.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+        p = c.execute("SELECT COUNT(*) c FROM projects").fetchone()["c"]
+        pend = c.execute("SELECT COUNT(*) c FROM projects WHERE approval_status='pending'").fetchone()["c"]
+        pay = c.execute("SELECT COUNT(*) c FROM payment_requests WHERE status='pending'").fetchone()["c"]
+    running = sum(1 for pid in list(manager.procs) if manager.is_alive(pid))
+    cpu = ram = 0
+    if PSUTIL:
+        try: cpu = psutil.cpu_percent(0.1); ram = psutil.virtual_memory().percent
+        except Exception: pass
+    return (
+        "<blockquote>👑 <b>ADMIN CONTROL PANEL — V4</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👥 Total Users: <b>{u}</b>\n"
+        f"📦 Total Projects: <b>{p}</b>\n"
+        f"🟢 Live Running: <b>{running}</b>\n"
+        f"🟡 Pending Bots: <b>{pend}</b>\n"
+        f"💳 Pending Payments: <b>{pay}</b>\n"
+        f"🖥 Server: CPU <b>{cpu:.1f}%</b> | RAM <b>{ram:.1f}%</b>\n"
+        "━━━━━━━━━━━━━━━━━━</blockquote>"
+    )
 
 
 def start_telegram_bot():
     if not TG_AVAILABLE or not BOT_TOKEN:
-        print("[telegram] disabled (no BOT_TOKEN or PTB not installed)")
+        print("[telegram] disabled (set BOT_TOKEN)")
         return
     global tg_app, _tg_loop
 
     async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        target = _reply_target(update)
-        if target is None: return
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🌐 ᴏᴘᴇɴ ᴅᴀsʜʙᴏᴀʀᴅ", url=f"http://{HOST}:{PORT}/")],
-            [InlineKeyboardButton("📦 ᴍʏ ᴘʀᴏᴊᴇᴄᴛs", callback_data="my_projects")],
-            [InlineKeyboardButton("👑 ᴀᴅᴍɪɴ", callback_data="admin")],
-        ])
-        await target.reply_text(
-            "<blockquote>"
-            "⚡ <b>ᴘʏᴛʜᴏɴ ᴄʟᴏᴜᴅ ʜᴏsᴛ</b> — V3\n"
+        tid = str(update.effective_user.id)
+        rows = [
+            [InlineKeyboardButton("🌐 Open Web Dashboard", url=f"http://{HOST}:{PORT}/")],
+            [InlineKeyboardButton("📦 My Bots", callback_data="user_projects"),
+             InlineKeyboardButton("💎 Buy Hosting Plan", callback_data="user_plans")],
+        ]
+        if _is_tg_admin(tid):
+            rows.append([InlineKeyboardButton("👑 Admin Control Panel", callback_data="adm_home")])
+        await update.message.reply_text(
+            "<blockquote>⚡ <b>PK PYTHON CLOUD HOST — V4</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "ᴜᴘʟᴏᴀᴅ ʏᴏᴜʀ ʙᴏᴛ. ᴡᴀɪᴛ ғᴏʀ ᴀᴘᴘʀᴏᴠᴀʟ. ᴅᴇᴘʟᴏʏ.\n"
-            f"👑 ᴏᴡɴᴇʀ: {OWNER_USER}"
-            "</blockquote>",
-            reply_markup=kb
+            "• Upload <code>.py</code> or <code>.zip</code> bots\n"
+            "• Auto package installation (OCR, Pyrogram, Telebot)\n"
+            "• Live logs, File Editor & 24/7 Uptime\n"
+            f"👑 Owner: @{OWNER_USER}</blockquote>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows)
         )
 
-    async def cmd_projects(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        target = _reply_target(update)
-        if target is None: return
-        tid = str(update.effective_user.id)
-        with db_ctx() as c:
-            user = c.execute("SELECT * FROM users WHERE telegram_id=?", (tid,)).fetchone()
-            if not user:
-                await target.reply_text(
-                    "<blockquote>🔗 <b>ʟɪɴᴋ ʏᴏᴜʀ ᴀᴄᴄᴏᴜɴᴛ ғɪʀsᴛ</b>\n\n"
-                    "sᴇɴᴅ <code>/link &lt;username&gt;</code> ᴛᴏ ʟɪɴᴋ.</blockquote>",
-                    parse_mode="HTML")
-                return
-            projs = c.execute("SELECT * FROM projects WHERE user_id=? ORDER BY id DESC",
-                             (user["id"],)).fetchall()
-        if not projs:
-            await target.reply_text("📭 <blockquote>ɴᴏ ᴘʀᴏᴊᴇᴄᴛs ʏᴇᴛ.</blockquote>",
-                                    parse_mode="HTML")
-            return
-        lines = ["<blockquote>📦 <b>ʏᴏᴜʀ ᴘʀᴏᴊᴇᴄᴛs</b>\n━━━━━━━━━━━━━━━━━━"]
-        for p in projs:
-            appr = p["approval_status"] or "pending"
-            icon = {"approved":"🟢","pending":"🟡","rejected":"🔴","suspended":"⛔"}.get(appr,"⚫")
-            lines.append(f"{icon} <b>#{p['id']}</b> {p['name']} — {appr.upper()}")
-        lines.append("━━━━━━━━━━━━━━━━━━</blockquote>")
-        await target.reply_text("\n".join(lines), parse_mode="HTML")
-
     async def cmd_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        target = _reply_target(update)
-        if target is None: return
         if not ctx.args:
-            await target.reply_text("ᴜsᴀɢᴇ: /link <username>"); return
-        username = ctx.args[0]
+            await update.message.reply_text("Usage: <code>/link your_username</code>", parse_mode="HTML"); return
+        username = ctx.args[0].strip()
         tid = str(update.effective_user.id)
         with db_ctx() as c:
-            user = c.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
+            user = c.execute("SELECT id, username FROM users WHERE LOWER(username)=LOWER(?)", (username,)).fetchone()
             if not user:
-                await target.reply_text("❌ ᴜsᴇʀ ɴᴏᴛ ғᴏᴜɴᴅ"); return
+                await update.message.reply_text("❌ Username not found on website."); return
             c.execute("UPDATE users SET telegram_id=? WHERE id=?", (tid, user["id"]))
-        await target.reply_text(
-            f"<blockquote>✅ <b>ʟɪɴᴋᴇᴅ</b>\n\nᴀᴄᴄᴏᴜɴᴛ: <b>{username}</b>\n"
-            f"ᴛᴇʟᴇɢʀᴀᴍ ɪᴅ: <code>{tid}</code></blockquote>",
-            parse_mode="HTML")
+        await update.message.reply_text(
+            f"✅ Linked account <b>{user['username']}</b> to Telegram ID <code>{tid}</code>",
+            parse_mode="HTML"
+        )
 
     async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        target = _reply_target(update)
-        if target is None: return
         tid = str(update.effective_user.id)
-        if tid != str(OWNER_ID) and not is_admin_tg(tid):
-            await target.reply_text("⛔ ᴜɴᴀᴜᴛʜᴏʀɪᴢᴇᴅ"); return
-        with db_ctx() as c:
-            u = c.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
-            p = c.execute("SELECT COUNT(*) c FROM projects").fetchone()["c"]
-            pend = c.execute("SELECT COUNT(*) c FROM projects WHERE approval_status='pending'").fetchone()["c"]
-        running = len([1 for pid in list(manager.procs) if manager.is_alive(pid)])
-        await target.reply_text(
-            "<blockquote>👑 <b>ᴀᴅᴍɪɴ sᴛᴀᴛs</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"👥 ᴜsᴇʀs: <b>{u}</b>\n"
-            f"📦 ᴘʀᴏᴊᴇᴄᴛs: <b>{p}</b>\n"
-            f"🟡 ᴘᴇɴᴅɪɴɢ: <b>{pend}</b>\n"
-            f"🟢 ʀᴜɴɴɪɴɢ: <b>{running}</b>\n"
-            "━━━━━━━━━━━━━━━━━━</blockquote>",
-            parse_mode="HTML")
-
-    def is_admin_tg(tid):
-        with db_ctx() as c:
-            r = c.execute("SELECT is_admin FROM users WHERE telegram_id=?", (tid,)).fetchone()
-            return bool(r and r["is_admin"])
+        if not _is_tg_admin(tid):
+            await update.message.reply_text("⛔ Unauthorized."); return
+        _ADMIN_STATE.pop(tid, None)
+        await update.message.reply_text(_admin_stats_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
 
     async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         q = update.callback_query
         await q.answer()
-        if q.data == "my_projects":
-            await cmd_projects(update, ctx)
-        elif q.data == "admin":
-            await cmd_admin(update, ctx)
+        tid = str(update.effective_user.id)
+        data = q.data
+
+        # User callbacks
+        if data == "user_projects":
+            with db_ctx() as c:
+                u = c.execute("SELECT * FROM users WHERE telegram_id=?", (tid,)).fetchone()
+                if not u:
+                    await q.message.reply_text("🔗 Link first using <code>/link username</code>", parse_mode="HTML"); return
+                projs = c.execute("SELECT * FROM projects WHERE user_id=? ORDER BY id DESC", (u["id"],)).fetchall()
+            if not projs:
+                await q.message.reply_text("📭 No bots uploaded yet."); return
+            lines = [f"📦 <b>Your Bots ({u['plan'].upper()})</b>\n"]
+            for p in projs:
+                st = "🟢 RUNNING" if manager.is_alive(p["id"]) else f"⚪ {p['status'].upper()}"
+                lines.append(f"• <b>#{p['id']} {p['name']}</b> — {st} ({p['approval_status']})")
+            await q.message.reply_text("\n".join(lines), parse_mode="HTML")
+            return
+
+        if data == "user_plans":
+            with db_ctx() as c:
+                plans = c.execute("SELECT * FROM plans WHERE active=1").fetchall()
+            txt = "💎 <b>HOSTING PLANS</b>\n━━━━━━━━━━━━━━━━━━\n"
+            for pl in plans:
+                txt += f"• <b>{pl['name']}</b> — ₹{pl['price_inr']} ({pl['days']} Days, {pl['max_projects']} Bots)\n"
+            txt += f"\nPay via UPI: <code>{UPI_ID}</code> and submit UTR on the website dashboard."
+            await q.message.reply_text(txt, parse_mode="HTML")
+            return
+
+        # Admin callbacks
+        if not _is_tg_admin(tid):
+            await q.message.reply_text("⛔ Admin only."); return
+
+        if data == "adm_home":
+            _ADMIN_STATE.pop(tid, None)
+            await q.message.edit_text(_admin_stats_text(), parse_mode="HTML", reply_markup=_admin_menu_kb())
+
+        elif data == "adm_pending":
+            with db_ctx() as c:
+                rows = c.execute(
+                    "SELECT p.*, u.username FROM projects p JOIN users u ON u.id=p.user_id "
+                    "WHERE p.approval_status='pending' ORDER BY p.id ASC LIMIT 10"
+                ).fetchall()
+            if not rows:
+                await q.message.edit_text("✅ No pending bot approvals.", reply_markup=_admin_menu_kb()); return
+            p = rows[0]
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Approve & Auto-Install", callback_data=f"appr_ok_{p['id']}"),
+                 InlineKeyboardButton("❌ Reject", callback_data=f"appr_no_{p['id']}")],
+                [InlineKeyboardButton("🔙 Back to Admin", callback_data="adm_home")]
+            ])
+            await q.message.edit_text(
+                f"🟡 <b>PENDING BOT (#{p['id']})</b>\n"
+                f"👤 User: @{p['username']}\n"
+                f"📦 Name: <b>{p['name']}</b>\n"
+                f"📄 File: <code>{p['original_filename']}</code>\n"
+                f"📝 Notes: {p['review_notes'] or 'Clean'}",
+                parse_mode="HTML", reply_markup=kb
+            )
+
+        elif data.startswith("appr_ok_"):
+            pid = int(data.split("_")[-1])
+            with db_ctx() as c:
+                p = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+                if p:
+                    c.execute("UPDATE projects SET approval_status='approved', reviewed_at=? WHERE id=?", (now_iso(), pid))
+                    log_approval(pid, 0, p["approval_status"], "approved", "Approved via Telegram", cursor=c)
+            if p:
+                manager.auto_install_background(pid)
+                tg_notify_user(p["user_id"], f"✅ Your bot <b>{p['name']}</b> (#{pid}) is approved! Packages are auto-installing.")
+            await q.message.edit_text(f"✅ Project #{pid} approved & auto-installing packages!", reply_markup=_admin_menu_kb())
+
+        elif data.startswith("appr_no_"):
+            pid = int(data.split("_")[-1])
+            with db_ctx() as c:
+                p = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+                if p:
+                    c.execute("UPDATE projects SET approval_status='rejected', rejection_reason='Rejected by admin via TG' WHERE id=?", (pid,))
+            if p:
+                tg_notify_user(p["user_id"], f"❌ Your bot <b>{p['name']}</b> (#{pid}) was rejected by admin.")
+            await q.message.edit_text(f"❌ Project #{pid} rejected.", reply_markup=_admin_menu_kb())
+
+        elif data == "adm_payments":
+            with db_ctx() as c:
+                pays = c.execute(
+                    "SELECT r.*, u.username FROM payment_requests r JOIN users u ON u.id=r.user_id "
+                    "WHERE r.status='pending' ORDER BY r.id ASC LIMIT 10"
+                ).fetchall()
+            if not pays:
+                await q.message.edit_text("✅ No pending payment requests.", reply_markup=_admin_menu_kb()); return
+            pay = pays[0]
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Activate Plan", callback_data=f"pay_ok_{pay['id']}"),
+                 InlineKeyboardButton("❌ Reject", callback_data=f"pay_no_{pay['id']}")],
+                [InlineKeyboardButton("🔙 Back", callback_data="adm_home")]
+            ])
+            await q.message.edit_text(
+                f"💳 <b>PAYMENT REQUEST #{pay['id']}</b>\n"
+                f"👤 User: @{pay['username']}\n"
+                f"💎 Plan: <b>{pay['plan_code'].upper()}</b> (₹{pay['amount_inr']})\n"
+                f"🧾 UTR/Ref: <code>{pay['utr_ref']}</code>",
+                parse_mode="HTML", reply_markup=kb
+            )
+
+        elif data.startswith("pay_ok_"):
+            rid = int(data.split("_")[-1])
+            with db_ctx() as c:
+                pay = c.execute("SELECT * FROM payment_requests WHERE id=?", (rid,)).fetchone()
+                if pay and pay["status"] == "pending":
+                    exp, pname = activate_user_plan(pay["user_id"], pay["plan_code"], cursor=c)
+                    c.execute("UPDATE payment_requests SET status='approved' WHERE id=?", (rid,))
+                    tg_notify_user(pay["user_id"], f"🎉 <b>{pname}</b> activated! Valid until <code>{exp[:10]}</code>.")
+            await q.message.edit_text(f"✅ Payment #{rid} approved & plan activated!", reply_markup=_admin_menu_kb())
+
+        elif data.startswith("pay_no_"):
+            rid = int(data.split("_")[-1])
+            with db_ctx() as c:
+                pay = c.execute("SELECT * FROM payment_requests WHERE id=?", (rid,)).fetchone()
+                if pay:
+                    c.execute("UPDATE payment_requests SET status='rejected' WHERE id=?", (rid,))
+                    tg_notify_user(pay["user_id"], "❌ Your payment request was rejected. Contact admin.")
+            await q.message.edit_text(f"❌ Payment #{rid} rejected.", reply_markup=_admin_menu_kb())
+
+        elif data == "adm_running":
+            alive_ids = [pid for pid in list(manager.procs) if manager.is_alive(pid)]
+            if not alive_ids:
+                await q.message.edit_text("⚪ No bots currently running.", reply_markup=_admin_menu_kb()); return
+            btns = []
+            lines = ["🤖 <b>LIVE RUNNING BOTS</b>\n"]
+            with db_ctx() as c:
+                for pid in alive_ids[:15]:
+                    p = c.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()
+                    st = manager.stats(pid)
+                    nm = p["name"] if p else f"Proj {pid}"
+                    lines.append(f"• #{pid} <b>{nm}</b> — RAM: {st['ram_mb']}MB | {st['uptime']}")
+                    btns.append([InlineKeyboardButton(f"⏹ Stop #{pid} ({nm})", callback_data=f"bot_stop_{pid}")])
+            btns.append([InlineKeyboardButton("🔙 Back", callback_data="adm_home")])
+            await q.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(btns))
+
+        elif data.startswith("bot_stop_"):
+            pid = int(data.split("_")[-1])
+            manager.stop(pid)
+            with db_ctx() as c:
+                c.execute("UPDATE projects SET status='stopped', pid=NULL WHERE id=?", (pid,))
+            await q.message.edit_text(f"⏹ Stopped bot #{pid}.", reply_markup=_admin_menu_kb())
+
+        elif data == "adm_users":
+            _ADMIN_STATE[tid] = {"action": "activate_plan"}
+            await q.message.edit_text(
+                "👥 <b>ACTIVATE USER PLAN</b>\n\n"
+                "Send message in format:\n<code>username 1m</code> or <code>username 2m</code> or <code>username 3m</code>\n"
+                "Example: <code>kumar 1m</code>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="adm_home")]])
+            )
+
+        elif data == "adm_backup":
+            await q.message.edit_text("⏳ Creating full ZIP backup (DB + All Projects)...")
+            zpath = create_full_backup_zip()
+            with open(zpath, "rb") as f:
+                await q.message.reply_document(
+                    document=f,
+                    filename=zpath.name,
+                    caption=f"📦 Full Cloud Backup ({now_iso()})"
+                )
+            await q.message.reply_text("✅ Backup sent!", reply_markup=_admin_menu_kb())
+
+        elif data == "adm_broadcast":
+            _ADMIN_STATE[tid] = {"action": "broadcast"}
+            await q.message.edit_text(
+                "📢 Send the broadcast message now (will be sent to all linked Telegram users):",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="adm_home")]])
+            )
+
+        elif data == "adm_settings":
+            with db_ctx() as c:
+                s = {r["key"]: r["value"] for r in c.execute("SELECT key,value FROM settings")}
+            up = "🟢 ON" if s.get("upload_system_enabled") == "1" else "🔴 OFF"
+            auto_ap = "🟢 ON" if s.get("auto_approval_enabled") == "1" else "🔴 OFF"
+            maint = "🟢 ON" if s.get("maintenance") == "1" else "🔴 OFF"
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"Uploads: {up}", callback_data="tgl_upload_system_enabled")],
+                [InlineKeyboardButton(f"Auto-Approval: {auto_ap}", callback_data="tgl_auto_approval_enabled")],
+                [InlineKeyboardButton(f"Maintenance: {maint}", callback_data="tgl_maintenance")],
+                [InlineKeyboardButton("🔙 Back", callback_data="adm_home")],
+            ])
+            await q.message.edit_text("⚙️ <b>QUICK SYSTEM TOGGLES</b>", parse_mode="HTML", reply_markup=kb)
+
+        elif data.startswith("tgl_"):
+            key = data[4:]
+            with db_ctx() as c:
+                cur = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+                new_val = "0" if (cur and cur["value"] == "1") else "1"
+                c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, new_val))
+            await q.message.edit_text(f"✅ Updated <code>{key}</code> = <b>{new_val}</b>", parse_mode="HTML", reply_markup=_admin_menu_kb())
+
+    async def on_admin_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        tid = str(update.effective_user.id)
+        if tid not in _ADMIN_STATE or not _is_tg_admin(tid):
+            return
+        st = _ADMIN_STATE.pop(tid)
+        txt = (update.message.text or "").strip()
+        if st["action"] == "broadcast":
+            with db_ctx() as c:
+                users = c.execute("SELECT telegram_id FROM users WHERE telegram_id IS NOT NULL").fetchall()
+            sent = 0
+            for u in users:
+                try:
+                    await tg_app.bot.send_message(chat_id=u["telegram_id"], text=f"📢 <b>ANNOUNCEMENT</b>\n\n{txt}", parse_mode="HTML")
+                    sent += 1
+                except Exception:
+                    pass
+            await update.message.reply_text(f"✅ Broadcast sent to {sent} users.", reply_markup=_admin_menu_kb())
+        elif st["action"] == "activate_plan":
+            parts = txt.split()
+            if len(parts) != 2:
+                await update.message.reply_text("❌ Format: <code>username 1m</code>", parse_mode="HTML"); return
+            uname, pcode = parts[0], parts[1].lower()
+            with db_ctx() as c:
+                u = c.execute("SELECT id, username FROM users WHERE LOWER(username)=LOWER(?)", (uname,)).fetchone()
+                if not u:
+                    await update.message.reply_text("❌ User not found."); return
+                try:
+                    exp, pname = activate_user_plan(u["id"], pcode, cursor=c)
+                except ValueError:
+                    await update.message.reply_text("❌ Invalid plan code (use 1m, 2m, 3m, free)."); return
+            tg_notify_user(u["id"], f"🎉 Admin activated <b>{pname}</b> for your account! Valid till <code>{exp[:10]}</code>.")
+            await update.message.reply_text(f"✅ Activated <b>{pname}</b> for @{u['username']} until {exp[:10]}", parse_mode="HTML", reply_markup=_admin_menu_kb())
 
     async def _run():
         global tg_app
         tg_app = ApplicationBuilder().token(BOT_TOKEN).build()
         tg_app.add_handler(CommandHandler("start", cmd_start))
-        tg_app.add_handler(CommandHandler("projects", cmd_projects))
-        tg_app.add_handler(CommandHandler("mybots", cmd_projects))
         tg_app.add_handler(CommandHandler("link", cmd_link))
         tg_app.add_handler(CommandHandler("admin", cmd_admin))
         tg_app.add_handler(CallbackQueryHandler(on_callback))
+        tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_admin_text))
         await tg_app.initialize()
         await tg_app.start()
         await tg_app.updater.start_polling()
-        print("[telegram] bot started")
-        stop_event = asyncio.Event()
-        await stop_event.wait()
+        print("[telegram] V4 admin bot started")
+        await asyncio.Event().wait()
 
     def thread_main():
         global _tg_loop
@@ -772,24 +1140,25 @@ def start_telegram_bot():
 
 def tg_notify(text: str):
     if not (TG_AVAILABLE and BOT_TOKEN and OWNER_ID and _tg_loop): return
-    chat_id = str(OWNER_ID)
-    with _BLOCKED_LOCK:
-        if chat_id in _BLOCKED_CHATS: return
     async def _send():
         try:
             await tg_app.bot.send_message(chat_id=OWNER_ID, text=text, parse_mode="HTML")
         except Exception as e:
-            msg = str(e).lower()
-            if "blocked" in msg or "forbidden" in msg or "chat not found" in msg:
-                with _BLOCKED_LOCK:
-                    _BLOCKED_CHATS.add(chat_id)
-                print(f"[tg_notify] owner chat blocked — unblock bot or fix OWNER_ID. Skipping.")
-            else:
-                print(f"[tg_notify] {e}")
-    try:
-        asyncio.run_coroutine_threadsafe(_send(), _tg_loop)
-    except Exception as e:
-        print(f"[tg_notify] queue error: {e}")
+            print(f"[tg_notify] {e}")
+    try: asyncio.run_coroutine_threadsafe(_send(), _tg_loop)
+    except Exception: pass
+
+
+def tg_notify_document(file_path: Path, caption: str):
+    if not (TG_AVAILABLE and BOT_TOKEN and OWNER_ID and _tg_loop): return
+    async def _send():
+        try:
+            with open(file_path, "rb") as f:
+                await tg_app.bot.send_document(chat_id=OWNER_ID, document=f, filename=file_path.name, caption=caption)
+        except Exception as e:
+            print(f"[tg_doc] {e}")
+    try: asyncio.run_coroutine_threadsafe(_send(), _tg_loop)
+    except Exception: pass
 
 
 def tg_notify_user(user_id, text: str):
@@ -798,27 +1167,17 @@ def tg_notify_user(user_id, text: str):
         row = c.execute("SELECT telegram_id FROM users WHERE id=?", (user_id,)).fetchone()
     if not row or not row["telegram_id"]: return
     chat_id = str(row["telegram_id"])
-    with _BLOCKED_LOCK:
-        if chat_id in _BLOCKED_CHATS: return
     async def _send():
         try:
             await tg_app.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
         except Exception as e:
-            msg = str(e).lower()
-            if "blocked" in msg or "forbidden" in msg or "chat not found" in msg:
-                with _BLOCKED_LOCK:
-                    _BLOCKED_CHATS.add(chat_id)
-                print(f"[tg_notify_user] user {user_id} blocked the bot, skipping")
-            else:
-                print(f"[tg_notify_user] {e}")
-    try:
-        asyncio.run_coroutine_threadsafe(_send(), _tg_loop)
-    except Exception as e:
-        print(f"[tg_notify_user] queue error: {e}")
+            print(f"[tg_user] {e}")
+    try: asyncio.run_coroutine_threadsafe(_send(), _tg_loop)
+    except Exception: pass
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FLASK APP
+# FLASK APP & SECURITY HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
@@ -827,23 +1186,8 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     PERMANENT_SESSION_LIFETIME=timedelta(days=7),
-    JSON_SORT_KEYS=False,
 )
 app.teardown_appcontext(close_db)
-
-
-@app.errorhandler(Exception)
-def _on_uncaught(e):
-    from werkzeug.exceptions import HTTPException
-    if isinstance(e, HTTPException):
-        return e
-    tb = traceback.format_exc()
-    print("\n" + "=" * 70)
-    print("UNCAUGHT 500 ERROR")
-    print("=" * 70)
-    print(tb)
-    print("=" * 70 + "\n")
-    return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
 
 
 def csrf():
@@ -853,7 +1197,7 @@ def csrf():
 
 
 def require_csrf():
-    if request.method in ("POST","PUT","DELETE","PATCH"):
+    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
         tok = request.headers.get("X-CSRF-Token") or request.form.get("_csrf")
         if not tok or tok != session.get("csrf"):
             abort(403, "CSRF")
@@ -869,9 +1213,7 @@ def login_required(f):
     @wraps(f)
     def w(*a, **k):
         if not session.get("user_id"):
-            if request.path.startswith("/api/"):
-                return jsonify({"error": "unauthorized"}), 401
-            return redirect(url_for("page_login"))
+            return jsonify({"error": "unauthorized"}), 401 if request.path.startswith("/api/") else redirect("/login")
         return f(*a, **k)
     return w
 
@@ -880,16 +1222,8 @@ def admin_required(f):
     @wraps(f)
     def w(*a, **k):
         u = current_user()
-        if not u: return jsonify({"error": "unauthorized"}), 401
-        if not u["is_admin"]:
-            if request.path.startswith("/api/"):
-                return jsonify({"error": "forbidden"}), 403
-            return ("<html><body style='background:#05050B;color:#fff;font-family:sans-serif;"
-                    "padding:40px;text-align:center'>"
-                    "<h1>⛔ 403 — Admin access required</h1>"
-                    "<p>Your account is not an administrator.</p>"
-                    "<p style='margin-top:20px'><a style='color:#00D9FF' href='/dashboard'>← Back to dashboard</a></p>"
-                    "</body></html>"), 403
+        if not u or not u["is_admin"]:
+            return jsonify({"error": "forbidden"}), 403
         return f(*a, **k)
     return w
 
@@ -901,26 +1235,12 @@ def _before():
 
 def esc(s):
     if s is None: return ""
-    return (str(s).replace("&","&amp;").replace("<","&lt;")
-            .replace(">","&gt;").replace('"',"&quot;").replace("'","&#39;"))
-
-
-_RL = {}
-_RL_LOCK = threading.Lock()
-
-def rate_limit(key, max_per_minute=30):
-    now = time.time()
-    with _RL_LOCK:
-        bucket = _RL.setdefault(key, [])
-        bucket[:] = [t for t in bucket if now - t < 60]
-        if len(bucket) >= max_per_minute:
-            return False
-        bucket.append(now)
-    return True
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#39;"))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# STYLES + JS
+# STYLES + JS + LAYOUT
 # ─────────────────────────────────────────────────────────────────────────────
 STYLE = """
 :root{
@@ -931,116 +1251,64 @@ STYLE = """
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{background:var(--bg);color:var(--txt);
   font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
-  min-height:100vh;line-height:1.5;-webkit-font-smoothing:antialiased}
-body::before{content:'';position:fixed;inset:0;z-index:-1;pointer-events:none;
-  background:radial-gradient(circle at 20% 0%,rgba(180,92,255,.08),transparent 50%),
-            radial-gradient(circle at 80% 100%,rgba(0,217,255,.06),transparent 50%)}
+  min-height:100vh;line-height:1.5}
 a{color:var(--cyan);text-decoration:none}
 .container{max-width:1200px;margin:0 auto;padding:20px}
-.nav{position:sticky;top:0;z-index:100;display:flex;gap:10px;align-items:center;
-  padding:14px 20px;background:rgba(9,10,18,.85);backdrop-filter:blur(20px);
+.nav{position:sticky;top:0;z-index:100;display:flex;gap:12px;align-items:center;
+  padding:14px 20px;background:rgba(9,10,18,.9);backdrop-filter:blur(20px);
   border-bottom:1px solid var(--border);flex-wrap:wrap}
 .nav .brand{font-size:18px;font-weight:800;
   background:linear-gradient(135deg,var(--pri),var(--cyan));
   -webkit-background-clip:text;-webkit-text-fill-color:transparent}
 .nav .spacer{flex:1}
-.nav a, .nav button{color:var(--txt);font-size:14px}
 .btn{display:inline-flex;align-items:center;gap:6px;padding:10px 16px;border-radius:10px;
   border:1px solid var(--border);background:linear-gradient(135deg,var(--pri),var(--cyan));
-  color:#fff;cursor:pointer;font-weight:600;font-size:14px;font-family:inherit;
-  transition:all .2s;text-decoration:none}
-.btn:hover{transform:translateY(-1px);box-shadow:0 8px 24px rgba(180,92,255,.35)}
+  color:#fff;cursor:pointer;font-weight:600;font-size:13px;transition:all .2s}
+.btn:hover{transform:translateY(-1px)}
 .btn.ghost{background:transparent;color:var(--txt)}
 .btn.ok{background:linear-gradient(135deg,var(--ok),#0fb870)}
 .btn.danger{background:linear-gradient(135deg,var(--err),#c2304a)}
 .btn.gold{background:linear-gradient(135deg,var(--gold),#e0a800);color:#111}
 .btn.sm{padding:6px 12px;font-size:12px}
-.btn:disabled{opacity:.5;cursor:not-allowed;transform:none!important}
-.card{background:var(--card);border:1px solid var(--border);border-radius:16px;
-  padding:20px;margin-bottom:14px}
+.btn:disabled{opacity:.45;cursor:not-allowed;transform:none!important}
+.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:20px;margin-bottom:14px}
 .grid{display:grid;gap:14px}
-.g2{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.g2{grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}
+.g3{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
 .g4{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
 .muted{color:var(--mute);font-size:13px}
-h1{font-size:24px;font-weight:700}
-h2{font-size:18px;font-weight:600;margin-bottom:12px}
 input,textarea,select{width:100%;padding:11px 14px;border-radius:10px;
-  background:var(--bg2);border:1px solid var(--border);color:var(--txt);
-  font-family:inherit;font-size:14px;outline:none}
-input:focus,textarea:focus{border-color:var(--pri);box-shadow:0 0 0 3px rgba(180,92,255,.15)}
+  background:var(--bg2);border:1px solid var(--border);color:var(--txt);font-size:14px;outline:none}
+textarea.code{font-family:'SF Mono',Menlo,Consolas,monospace;font-size:13px;line-height:1.5;background:#020206;color:#d6f5d6}
 .badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;font-weight:700}
-.badge.running,.badge.approved{background:rgba(22,217,139,.15);color:var(--ok)}
+.badge.running,.badge.approved,.badge.ready{background:rgba(22,217,139,.15);color:var(--ok)}
 .badge.stopped{background:rgba(139,143,168,.15);color:var(--mute)}
 .badge.crashed,.badge.failed,.badge.rejected{background:rgba(255,69,101,.15);color:var(--err)}
-.badge.pending,.badge.installing,.badge.starting{background:rgba(255,201,40,.15);color:var(--gold)}
-.badge.suspended{background:rgba(180,92,255,.18);color:var(--pri)}
+.badge.pending,.badge.installing{background:rgba(255,201,40,.15);color:var(--gold)}
 .stat{background:var(--card);padding:18px;border-radius:14px;border:1px solid var(--border)}
-.stat .v{font-size:24px;font-weight:800;
-  background:linear-gradient(135deg,var(--pri),var(--cyan));
+.stat .v{font-size:22px;font-weight:800;background:linear-gradient(135deg,var(--pri),var(--cyan));
   -webkit-background-clip:text;-webkit-text-fill-color:transparent}
-.stat .l{color:var(--mute);font-size:11px;text-transform:uppercase;letter-spacing:1px;margin-top:4px}
-table{width:100%;border-collapse:collapse;font-size:14px}
+.stat .l{color:var(--mute);font-size:11px;text-transform:uppercase;margin-top:4px}
+table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:10px;text-align:left;border-bottom:1px solid var(--border)}
-th{color:var(--mute);font-size:11px;text-transform:uppercase;font-weight:600}
+th{color:var(--mute);font-size:11px;text-transform:uppercase}
 .mono{font-family:'SF Mono',Menlo,Consolas,monospace;font-size:12px}
-.log{background:#000;color:#a0e0a0;padding:14px;border-radius:10px;
-  font-family:'SF Mono',monospace;font-size:12px;max-height:400px;overflow-y:auto;
-  white-space:pre-wrap;word-break:break-all;border:1px solid var(--border)}
+.log{background:#000;color:#a0e0a0;padding:14px;border-radius:10px;font-family:monospace;
+  font-size:12px;max-height:380px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;border:1px solid var(--border)}
 .toast{position:fixed;top:20px;right:20px;padding:14px 20px;border-radius:12px;
-  background:var(--card);border:1px solid var(--border);z-index:99999;max-width:340px;
-  animation:slideIn .25s ease;box-shadow:0 8px 30px rgba(0,0,0,.5)}
-.toast.ok{border-color:var(--ok)} .toast.err{border-color:var(--err)}
-@keyframes slideIn{from{transform:translateX(120%)}to{transform:translateX(0)}}
-.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;
-  align-items:center;justify-content:center;z-index:99998;padding:20px}
-.modal-bg.show{display:flex}
-.modal{background:var(--card);border:1px solid var(--border);border-radius:16px;
-  padding:24px;max-width:480px;width:100%}
+  background:var(--card);border:1px solid var(--ok);z-index:99999;max-width:340px}
+.toast.err{border-color:var(--err)}
 .tab{display:flex;gap:6px;border-bottom:1px solid var(--border);margin-bottom:16px;overflow-x:auto}
-.tab button{padding:10px 16px;background:none;border:none;color:var(--mute);
-  border-bottom:2px solid transparent;cursor:pointer;font-size:14px;white-space:nowrap}
+.tab button{padding:10px 16px;background:none;border:none;color:var(--mute);border-bottom:2px solid transparent;cursor:pointer}
 .tab button.on{color:var(--pri);border-bottom-color:var(--pri)}
-.pane{display:none}
-.pane.on{display:block}
-.drop{border:2px dashed var(--border);border-radius:14px;padding:40px;
-  text-align:center;cursor:pointer;transition:all .2s}
-.drop:hover,.drop.over{border-color:var(--pri);background:rgba(180,92,255,.05)}
-.empty{text-align:center;padding:40px 20px;color:var(--mute)}
-.hero{text-align:center;padding:60px 20px}
-.hero h1{font-size:36px;
-  background:linear-gradient(135deg,var(--pri),var(--cyan));
-  -webkit-background-clip:text;-webkit-text-fill-color:transparent;margin-bottom:8px}
-.auth-box{max-width:400px;margin:60px auto;padding:32px}
-.admin-wrap{display:grid;grid-template-columns:260px 1fr;min-height:calc(100vh - 60px)}
-.admin-side{background:var(--sidebar);border-right:1px solid var(--border);padding:20px 12px}
-.admin-side .sect{font-size:10px;text-transform:uppercase;color:var(--mute);
-  letter-spacing:1.5px;padding:14px 12px 6px}
-.admin-side a{display:flex;align-items:center;gap:10px;padding:10px 12px;
-  border-radius:10px;color:var(--txt);font-size:14px;margin:2px 0}
-.admin-side a:hover{background:rgba(180,92,255,.1)}
-.admin-side a.on{background:linear-gradient(135deg,rgba(180,92,255,.25),rgba(0,217,255,.15));
-  border:1px solid var(--border)}
+.pane{display:none}.pane.on{display:block}
+.drop{border:2px dashed var(--border);border-radius:14px;padding:36px;text-align:center;cursor:pointer}
+.admin-wrap{display:grid;grid-template-columns:240px 1fr;min-height:calc(100vh - 60px)}
+.admin-side{background:var(--sidebar);border-right:1px solid var(--border);padding:16px 10px}
+.admin-side a{display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:10px;color:var(--txt);font-size:13px;margin:2px 0}
+.admin-side a.on{background:rgba(180,92,255,.22);border:1px solid var(--border)}
 .admin-main{padding:24px;overflow-x:auto}
-@media(max-width:760px){
-  .admin-wrap{grid-template-columns:1fr}
-  .admin-side{display:flex;overflow-x:auto;padding:8px;border-right:none;border-bottom:1px solid var(--border)}
-  .admin-side a{white-space:nowrap}
-  .admin-side .sect{display:none}
-}
-.toggle{display:inline-flex;align-items:center;gap:12px;padding:14px 18px;
-  background:var(--bg2);border:1px solid var(--border);border-radius:12px;
-  min-width:260px;justify-content:space-between}
-.toggle .sw{position:relative;width:48px;height:26px;border-radius:20px;
-  background:#2a2c3d;cursor:pointer;transition:.2s;flex-shrink:0}
-.toggle .sw.on{background:linear-gradient(135deg,var(--pri),var(--cyan))}
-.toggle .sw::after{content:'';position:absolute;top:3px;left:3px;width:20px;height:20px;
-  border-radius:50%;background:#fff;transition:.2s}
-.toggle .sw.on::after{left:25px}
-.toggle .lbl{font-size:14px}
-.toggle .lbl small{display:block;color:var(--mute);font-size:11px;margin-top:2px}
-.progress{height:8px;background:var(--bg2);border-radius:6px;overflow:hidden;margin-top:10px}
-.progress .bar{height:100%;background:linear-gradient(90deg,var(--pri),var(--cyan));
-  width:0;transition:width .2s}
+@media(max-width:760px){.admin-wrap{grid-template-columns:1fr}.admin-side{display:flex;overflow-x:auto}}
 """
 
 JS = """
@@ -1056,209 +1324,152 @@ async function api(method,url,body,isForm){
   return d;
 }
 function toast(m,t='ok'){
-  const el=document.createElement('div');el.className='toast '+t;el.textContent=m;
-  document.body.appendChild(el);setTimeout(()=>el.remove(),4000);
-}
-function confirmBox(m){
-  return new Promise(res=>{
-    const bg=document.createElement('div');bg.className='modal-bg show';
-    bg.innerHTML=`<div class="modal"><p style="margin-bottom:20px;white-space:pre-wrap">${m}</p>
-      <div style="display:flex;gap:10px;justify-content:flex-end">
-      <button class="btn ghost" id="no">ᴄᴀɴᴄᴇʟ</button>
-      <button class="btn danger" id="yes">ᴄᴏɴғɪʀᴍ</button></div></div>`;
-    document.body.appendChild(bg);
-    bg.querySelector('#yes').onclick=()=>{bg.remove();res(true);};
-    bg.querySelector('#no').onclick=()=>{bg.remove();res(false);};
-  });
+  const el=document.createElement('div');el.className='toast '+(t==='err'?'err':'');el.textContent=m;
+  document.body.appendChild(el);setTimeout(()=>el.remove(),3500);
 }
 async function doLogout(){try{await api('POST','/api/logout');}catch(e){}location.href='/login';}
 """
 
 
-def page(title, body, user=None, extra_js="", extra_head="", nav_override=None):
+def page(title, body, user=None, extra_js="", nav_override=None):
     db = get_db()
     s = {r["key"]: r["value"] for r in db.execute("SELECT key,value FROM settings")}
     if s.get("maintenance") == "1" and (not user or not user["is_admin"]):
-        return ("<html><body style='background:#05050B;color:#fff;font-family:sans-serif;"
-                "padding:40px;text-align:center'><h1>🔧 ᴍᴀɪɴᴛᴇɴᴀɴᴄᴇ</h1>"
-                f"<p>{esc(s.get('announcement') or '')}</p></body></html>"), 503
-    if nav_override is not None:
+        return "<html><body style='background:#05050B;color:#fff;padding:40px;text-align:center'><h1>🔧 Under Maintenance</h1></body></html>", 503
+    if nav_override:
         nav = nav_override
     elif user:
-        admin_link = '<a href="/admin" style="color:var(--gold)">👑 ᴀᴅᴍɪɴ</a>' if user["is_admin"] else ""
+        adm = '<a href="/admin" style="color:var(--gold)">👑 Admin</a>' if user["is_admin"] else ""
         nav = f"""
         <div class="nav">
-          <span class="brand">⚡ {esc(s.get('site_name','Python Cloud Host'))} V3</span>
+          <span class="brand">⚡ {esc(s.get('site_name','PK Cloud Host'))} V4</span>
           <div class="spacer"></div>
-          <a href="/dashboard">ᴅᴀsʜʙᴏᴀʀᴅ</a>
-          <a href="/upload">ᴜᴘʟᴏᴀᴅ</a>
-          <a href="/support">sᴜᴘᴘᴏʀᴛ</a>
-          {admin_link}
+          <a href="/dashboard">Dashboard</a>
+          <a href="/upload">Upload</a>
+          <a href="/plans" style="color:var(--gold)">💎 Plans</a>
+          <a href="/support">Support</a>
+          {adm}
           <span class="muted">@{esc(user['username'])}</span>
-          <button class="btn ghost sm" onclick="doLogout()">ʟᴏɢᴏᴜᴛ</button>
+          <button class="btn ghost sm" onclick="doLogout()">Logout</button>
         </div>"""
     else:
         nav = f"""
         <div class="nav">
-          <span class="brand">⚡ {esc(s.get('site_name','Python Cloud Host'))} V3</span>
+          <span class="brand">⚡ {esc(s.get('site_name','PK Cloud Host'))} V4</span>
           <div class="spacer"></div>
-          <a href="/login">ʟᴏɢɪɴ</a>
-          <a href="/register" class="btn sm">sɪɢɴ ᴜᴘ</a>
+          <a href="/plans">💎 Pricing</a>
+          <a href="/login">Login</a>
+          <a href="/register" class="btn sm">Sign Up</a>
         </div>"""
-    ann = ""
-    if s.get("announcement") and s.get("maintenance") != "1":
-        ann = (f'<div style="padding:10px 20px;background:rgba(255,201,40,.1);'
-               f'border-bottom:1px solid rgba(255,201,40,.3);color:var(--gold);'
-               f'text-align:center;font-size:14px">📢 {esc(s["announcement"])}</div>')
-    return f"""<!DOCTYPE html><html lang="en"><head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)} — {esc(s.get('site_name','PCH'))}</title>
-<meta name="csrf" content="{csrf()}">
-<style>{STYLE}</style>{extra_head}
-</head><body>
-{nav}{ann}
-{body}
-<script>{JS}
-{extra_js}
-</script></body></html>"""
+    return f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(title)}</title><meta name="csrf" content="{csrf()}"><style>{STYLE}</style></head>
+<body>{nav}{body}<script>{JS}{extra_js}</script></body></html>"""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# PUBLIC ROUTES
+# PUBLIC & AUTH ROUTES
 # ─────────────────────────────────────────────────────────────────────────────
 @app.route("/")
 def page_index():
     if session.get("user_id"): return redirect("/dashboard")
-    s = {r["key"]: r["value"] for r in get_db().execute("SELECT key,value FROM settings")}
+    plans = get_db().execute("SELECT * FROM plans WHERE active=1 AND price_inr>0 ORDER BY price_inr").fetchall()
+    p_cards = "".join(
+        f'<div class="card" style="text-align:center">'
+        f'<h3>{esc(p["name"])}</h3>'
+        f'<div style="font-size:32px;font-weight:800;color:var(--gold);margin:10px 0">₹{p["price_inr"]}</div>'
+        f'<div class="muted">{p["days"]} Days Validity • Up to {p["max_projects"]} Bots</div>'
+        f'<div class="muted" style="margin:8px 0">Auto Package Install • 24/7 Auto-Restart</div>'
+        f'<a href="/register" class="btn" style="margin-top:12px">Get Started</a></div>'
+        for p in plans
+    )
     body = f"""
     <div class="container">
-      <div class="hero">
-        <h1>⚡ {esc(s.get('site_name','Python Cloud Host'))} V3</h1>
-        <p class="muted" style="margin-bottom:24px">{esc(s.get('tagline',''))}</p>
-        <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap">
-          <a href="/register" class="btn">🚀 ɢᴇᴛ sᴛᴀʀᴛᴇᴅ</a>
-          <a href="/login" class="btn ghost">🔑 ʟᴏɢɪɴ</a>
-        </div>
-        <p class="muted" style="margin-top:40px">👑 ᴏᴡɴᴇʀ: {esc(s.get('owner',''))}</p>
+      <div style="text-align:center;padding:50px 10px">
+        <h1 style="font-size:36px;background:linear-gradient(135deg,var(--pri),var(--cyan));-webkit-background-clip:text;-webkit-text-fill-color:transparent">
+          ⚡ PK Python Cloud Host V4
+        </h1>
+        <p class="muted" style="margin:12px 0 24px">Upload your Telegram Bot (.py or .zip). Packages auto-install. Stay online 24/7.</p>
+        <a href="/register" class="btn">🚀 Create Account</a>
+        <a href="/login" class="btn ghost">🔑 Login</a>
       </div>
-      <div class="grid g4" style="margin-top:40px">
-        <div class="stat"><div class="v">📤</div><div class="l">ᴜᴘʟᴏᴀᴅ .ᴘʏ / .ᴢɪᴘ</div></div>
-        <div class="stat"><div class="v">🛡️</div><div class="l">ᴀᴅᴍɪɴ ᴀᴘᴘʀᴏᴠᴀʟ</div></div>
-        <div class="stat"><div class="v">▶️</div><div class="l">ʀᴜɴ & ᴍᴏɴɪᴛᴏʀ</div></div>
-        <div class="stat"><div class="v">📊</div><div class="l">ʟɪᴠᴇ ᴄᴏɴsᴏʟᴇ</div></div>
-      </div>
+      <h2 style="text-align:center;margin-bottom:16px">💎 Affordable Hosting Plans</h2>
+      <div class="grid g3">{p_cards}</div>
     </div>"""
     return page("Home", body)
 
 
 @app.route("/register")
 def page_register():
-    if session.get("user_id"): return redirect("/dashboard")
-    body = """
-    <div class="container"><div class="card auth-box">
-      <h2>📝 ᴄʀᴇᴀᴛᴇ ᴀᴄᴄᴏᴜɴᴛ</h2>
-      <div style="margin-top:16px"><label class="muted">ᴜsᴇʀɴᴀᴍᴇ</label>
-        <input id="u" placeholder="your_username"></div>
-      <div style="margin-top:12px"><label class="muted">ᴇᴍᴀɪʟ (ᴏᴘᴛɪᴏɴᴀʟ)</label>
-        <input id="e" type="email" placeholder="you@example.com"></div>
-      <div style="margin-top:12px"><label class="muted">ᴘᴀssᴡᴏʀᴅ</label>
-        <input id="p" type="password" placeholder="min 8 chars"></div>
-      <button class="btn" style="width:100%;margin-top:20px;justify-content:center"
-        onclick="reg()">ᴄʀᴇᴀᴛᴇ →</button>
-      <p class="muted" style="margin-top:14px;text-align:center">
-        ᴀʟʀᴇᴀᴅʏ ʜᴀᴠᴇ ᴏɴᴇ? <a href="/login">ʟᴏɢɪɴ</a></p>
+    body = """<div class="container"><div class="card" style="max-width:400px;margin:50px auto">
+      <h2>📝 Create Account</h2>
+      <div style="margin-top:14px"><label class="muted">Username</label><input id="u" placeholder="username"></div>
+      <div style="margin-top:12px"><label class="muted">Password (8+ chars)</label><input id="p" type="password"></div>
+      <button class="btn" style="width:100%;margin-top:18px;justify-content:center" onclick="reg()">Create Account</button>
+      <p class="muted" style="margin-top:12px;text-align:center">Have an account? <a href="/login">Login</a></p>
     </div></div>"""
-    js = """
-    async function reg(){
-      const u=document.getElementById('u').value.trim();
-      const e=document.getElementById('e').value.trim();
-      const p=document.getElementById('p').value;
-      if(u.length<3)return toast('ᴜsᴇʀɴᴀᴍᴇ ᴛᴏᴏ sʜᴏʀᴛ','err');
-      if(p.length<8)return toast('ᴘᴀssᴡᴏʀᴅ ᴛᴏᴏ sʜᴏʀᴛ (8+)','err');
-      try{await api('POST','/api/register',{username:u,email:e,password:p});
-        toast('ᴀᴄᴄᴏᴜɴᴛ ᴄʀᴇᴀᴛᴇᴅ!');
-        setTimeout(()=>location.href='/dashboard',500);
-      }catch(err){toast(err.message,'err');}
+    js = """async function reg(){
+      const u=document.getElementById('u').value.trim(), p=document.getElementById('p').value;
+      try{await api('POST','/api/register',{username:u,password:p});toast('Account created!');setTimeout(()=>location.href='/dashboard',500);}
+      catch(e){toast(e.message,'err');}
     }"""
     return page("Register", body, extra_js=js)
 
 
 @app.route("/login")
 def page_login():
-    if session.get("user_id"): return redirect("/dashboard")
-    body = """
-    <div class="container"><div class="card auth-box">
-      <h2>🔑 ᴡᴇʟᴄᴏᴍᴇ ʙᴀᴄᴋ</h2>
-      <div style="margin-top:16px"><label class="muted">ᴜsᴇʀɴᴀᴍᴇ</label>
-        <input id="u" placeholder="your_username"></div>
-      <div style="margin-top:12px"><label class="muted">ᴘᴀssᴡᴏʀᴅ</label>
-        <input id="p" type="password"></div>
-      <label style="display:flex;gap:8px;margin-top:12px;align-items:center;font-size:13px">
-        <input type="checkbox" id="r" style="width:auto"> ʀᴇᴍᴇᴍʙᴇʀ ᴍᴇ</label>
-      <button class="btn" style="width:100%;margin-top:20px;justify-content:center"
-        onclick="log()">ʟᴏɢɪɴ →</button>
+    body = """<div class="container"><div class="card" style="max-width:400px;margin:50px auto">
+      <h2>🔑 Login</h2>
+      <div style="margin-top:14px"><label class="muted">Username</label><input id="u"></div>
+      <div style="margin-top:12px"><label class="muted">Password</label><input id="p" type="password"></div>
+      <button class="btn" style="width:100%;margin-top:18px;justify-content:center" onclick="log()">Login</button>
     </div></div>"""
-    js = """
-    async function log(){
-      const u=document.getElementById('u').value.trim();
-      const p=document.getElementById('p').value;
-      const r=document.getElementById('r').checked;
-      if(!u||!p)return toast('ғɪʟʟ ᴀʟʟ ғɪᴇʟᴅs','err');
-      try{await api('POST','/api/login',{username:u,password:p,remember:r});
-        toast('ᴡᴇʟᴄᴏᴍᴇ!');setTimeout(()=>location.href='/dashboard',400);
-      }catch(e){toast(e.message,'err');}
-    }
-    document.getElementById('p').addEventListener('keypress',e=>{if(e.key==='Enter')log();});"""
+    js = """async function log(){
+      const u=document.getElementById('u').value.trim(), p=document.getElementById('p').value;
+      try{await api('POST','/api/login',{username:u,password:p,remember:true});location.href='/dashboard';}
+      catch(e){toast(e.message,'err');}
+    }"""
     return page("Login", body, extra_js=js)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# AUTH API
-# ─────────────────────────────────────────────────────────────────────────────
 @app.route("/api/register", methods=["POST"])
 def api_register():
     require_csrf()
-    if not rate_limit(f"reg:{request.remote_addr}", 10):
-        return jsonify({"error": "rate limited"}), 429
     d = request.get_json() or {}
     u = (d.get("username") or "").strip()
-    e = (d.get("email") or "").strip()
     p = d.get("password") or ""
     if not re.match(r"^[a-zA-Z0-9_]{3,32}$", u):
-        return jsonify({"error": "username: 3-32 letters/numbers/underscore"}), 400
+        return jsonify({"error": "Invalid username (3-32 chars)"}), 400
     if len(p) < 8:
-        return jsonify({"error": "password too short (min 8)"}), 400
+        return jsonify({"error": "Password min 8 chars"}), 400
     db = get_db()
-    if db.execute("SELECT 1 FROM users WHERE username=?", (u,)).fetchone():
-        return jsonify({"error": "username already taken"}), 400
+    if db.execute("SELECT 1 FROM users WHERE LOWER(username)=LOWER(?)", (u,)).fetchone():
+        return jsonify({"error": "Username already taken"}), 400
     is_first = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] == 0
-    is_owner = u.lower() == OWNER_USER.lower()
-    is_admin = int(is_first or is_owner)
-    db.execute("INSERT INTO users(username,email,password_hash,is_admin,created_at) VALUES(?,?,?,?,?)",
-               (u, e, generate_password_hash(p), is_admin, now_iso()))
+    is_admin = int(is_first or u.lower() == OWNER_USER.lower())
+    exp = (now_dt() + timedelta(days=7)).isoformat(timespec="seconds")
+    db.execute(
+        "INSERT INTO users(username,password_hash,is_admin,plan,plan_expires_at,max_projects,created_at) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (u, generate_password_hash(p), is_admin, "3m" if is_admin else "free", exp, 50 if is_admin else 1, now_iso())
+    )
     db.commit()
-    tg_notify(f"<blockquote>👤 <b>ɴᴇᴡ ᴜsᴇʀ ʀᴇɢɪsᴛᴇʀᴇᴅ</b>\n"
-              f"ᴜsᴇʀɴᴀᴍᴇ: <b>{esc(u)}</b>\n"
-              f"ᴇᴍᴀɪʟ: {esc(e) or '—'}\n"
-              f"ᴛɪᴍᴇ: {now_iso()}</blockquote>")
-    return jsonify({"ok": True, "is_admin": bool(is_admin)})
+    tg_notify(f"👤 New User Registered: <b>{esc(u)}</b>")
+    return jsonify({"ok": True})
 
 
 @app.route("/api/login", methods=["POST"])
 def api_login():
     require_csrf()
-    if not rate_limit(f"login:{request.remote_addr}", 20):
-        return jsonify({"error": "too many attempts, try later"}), 429
     d = request.get_json() or {}
     u = (d.get("username") or "").strip()
     p = d.get("password") or ""
     db = get_db()
-    row = db.execute("SELECT * FROM users WHERE username=?", (u,)).fetchone()
+    row = db.execute("SELECT * FROM users WHERE LOWER(username)=LOWER(?)", (u,)).fetchone()
     if not row or not check_password_hash(row["password_hash"], p):
-        return jsonify({"error": "invalid credentials"}), 401
+        return jsonify({"error": "Invalid credentials"}), 401
     if row["suspended"]:
-        return jsonify({"error": "account suspended"}), 403
-    session.permanent = bool(d.get("remember"))
+        return jsonify({"error": "Account suspended"}), 403
+    session.permanent = True
     session["user_id"] = row["id"]
     db.execute("UPDATE users SET last_login=? WHERE id=?", (now_iso(), row["id"]))
     db.commit()
@@ -1272,266 +1483,194 @@ def api_logout():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# PLANS & BILLING (1 Month ₹50, 2 Months ₹99, 3 Months ₹139)
+# ─────────────────────────────────────────────────────────────────────────────
+@app.route("/plans")
+def page_plans():
+    u = current_user()
+    db = get_db()
+    plans = db.execute("SELECT * FROM plans WHERE active=1 AND price_inr>0 ORDER BY price_inr").fetchall()
+    upi = get_setting("upi_id", UPI_ID)
+    cards = "".join(
+        f'<div class="card" style="text-align:center">'
+        f'<h3>{esc(p["name"])}</h3>'
+        f'<div style="font-size:32px;font-weight:800;color:var(--gold);margin:10px 0">₹{p["price_inr"]}</div>'
+        f'<div class="muted">{p["days"]} Days • Max {p["max_projects"]} Bots • Auto-Restart</div>'
+        f'<button class="btn gold" style="margin-top:14px" onclick="selectPlan(\'{p["code"]}\',{p["price_inr"]})">Select Plan</button>'
+        f'</div>' for p in plans
+    )
+    reqs_html = ""
+    if u:
+        reqs = db.execute("SELECT * FROM payment_requests WHERE user_id=? ORDER BY id DESC LIMIT 10", (u["id"],)).fetchall()
+        reqs_html = "<div class='card'><h3>🧾 Your Payment History</h3><table><tr><th>ID</th><th>Plan</th><th>Amount</th><th>UTR</th><th>Status</th></tr>" + \
+            ("".join(f"<tr><td>#{r['id']}</td><td>{r['plan_code'].upper()}</td><td>₹{r['amount_inr']}</td><td class='mono'>{esc(r['utr_ref'])}</td><td><span class='badge {r['status']}'>{r['status'].upper()}</span></td></tr>" for r in reqs) or "<tr><td colspan='5' class='muted'>No payments yet</td></tr>") + "</table></div>"
+
+    body = f"""<div class="container">
+      <h1 style="margin-bottom:16px">💎 Subscription Plans</h1>
+      <div class="grid g3">{cards}</div>
+      <div class="card" id="pay-box" style="display:none;margin-top:16px">
+        <h3>💳 Complete UPI Payment</h3>
+        <p style="margin:8px 0">Pay <b id="pay-amt" style="color:var(--gold)"></b> to UPI ID: <code style="font-size:16px">{esc(upi)}</code></p>
+        <input id="pcode" type="hidden">
+        <div style="margin-top:10px"><label class="muted">Enter 12-Digit UPI Transaction ID / UTR Number</label>
+          <input id="utr" placeholder="e.g. 435612987654"></div>
+        <button class="btn ok" style="margin-top:14px" onclick="submitPay()">Submit Payment Proof</button>
+      </div>
+      {reqs_html}
+    </div>"""
+    js = """
+    function selectPlan(code, amt){
+      document.getElementById('pay-box').style.display='block';
+      document.getElementById('pcode').value=code;
+      document.getElementById('pay-amt').textContent='₹'+amt;
+      document.getElementById('pay-box').scrollIntoView({behavior:'smooth'});
+    }
+    async function submitPay(){
+      const code=document.getElementById('pcode').value, utr=document.getElementById('utr').value.trim();
+      if(!utr) return toast('Enter UTR number','err');
+      try{await api('POST','/api/plans/buy',{plan_code:code,utr_ref:utr});toast('Submitted! Admin will activate shortly.');setTimeout(()=>location.reload(),1000);}
+      catch(e){toast(e.message,'err');}
+    }"""
+    return page("Hosting Plans", body, user=u, extra_js=js)
+
+
+@app.route("/api/plans/buy", methods=["POST"])
+@login_required
+def api_plans_buy():
+    require_csrf()
+    u = current_user()
+    d = request.get_json() or {}
+    code = (d.get("plan_code") or "").strip()
+    utr = (d.get("utr_ref") or "").strip()[:60]
+    if not utr:
+        return jsonify({"error": "UTR reference required"}), 400
+    db = get_db()
+    plan = db.execute("SELECT * FROM plans WHERE code=? AND active=1", (code,)).fetchone()
+    if not plan:
+        return jsonify({"error": "Invalid plan"}), 400
+    cur = db.execute(
+        "INSERT INTO payment_requests(user_id,plan_code,amount_inr,utr_ref,created_at) VALUES(?,?,?,?,?)",
+        (u["id"], code, plan["price_inr"], utr, now_iso())
+    )
+    db.commit()
+    tg_notify(
+        f"💳 <b>NEW PAYMENT REQUEST #{cur.lastrowid}</b>\n"
+        f"👤 User: @{esc(u['username'])}\n"
+        f"💎 Plan: <b>{esc(plan['name'])}</b> (₹{plan['price_inr']})\n"
+        f"🧾 UTR: <code>{esc(utr)}</code>\n"
+        f"Open /admin in Telegram to approve!"
+    )
+    return jsonify({"ok": True})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # DASHBOARD
 # ─────────────────────────────────────────────────────────────────────────────
-def approval_badge(status):
-    s = status or "pending"
-    return f'<span class="badge {s}">● {s.upper()}</span>'
-
-
-def approval_hint(status, rejection_reason=None):
-    if status == "pending":
-        return "⏳ 𝐖𝐚𝐢𝐭𝐢𝐧𝐠 𝐅𝐨𝐫 𝐀𝐝𝐦𝐢𝐧 𝐀𝐩𝐩𝐫𝐨𝐯𝐚𝐥 — Your project is waiting for administrator approval."
-    if status == "approved":
-        return "✅ 𝐘𝐨𝐮𝐫 𝐏𝐫𝐨𝐣𝐞𝐜𝐭 𝐈𝐬 𝐀𝐩𝐩𝐫𝐨𝐯𝐞𝐝 — Deployment is available."
-    if status == "rejected":
-        r = f" Reason: {rejection_reason}" if rejection_reason else ""
-        return f"❌ Submission rejected. Check the administrator's reason.{r}"
-    if status == "suspended":
-        return "⛔ Project is temporarily suspended by the administrator."
-    return ""
-
-
 @app.route("/dashboard")
 @login_required
 def page_dashboard():
     u = current_user()
     db = get_db()
-    projs = db.execute("SELECT * FROM projects WHERE user_id=? ORDER BY id DESC",
-                      (u["id"],)).fetchall()
-    running = sum(1 for p in projs if manager.is_alive(p["id"]))
-    pending = sum(1 for p in projs if (p["approval_status"] or "pending") == "pending")
-    approved = sum(1 for p in projs if p["approval_status"] == "approved")
-    rejected = sum(1 for p in projs if p["approval_status"] == "rejected")
-    cpu = ram = 0
-    if PSUTIL:
-        try: cpu = psutil.cpu_percent(0.1); ram = psutil.virtual_memory().percent
-        except Exception: pass
-    storage = 0
+    projs = db.execute("SELECT * FROM projects WHERE user_id=? ORDER BY id DESC", (u["id"],)).fetchall()
+    active = is_user_plan_active(u)
+    exp_str = (u["plan_expires_at"] or "Never")[:10]
+    plan_banner = "" if active else '<div class="card" style="border-color:var(--err);color:var(--err)">⚠️ Your subscription plan has expired! <a href="/plans">Renew now</a> to start your bots.</div>'
+
+    cards = ""
     for p in projs:
-        d = Path(p["directory"])
-        if d.exists():
-            for f in d.rglob("*"):
-                try: storage += f.stat().st_size
-                except Exception: pass
-    cfg = upload_config()
-    cards = "".join(render_proj_card(p) for p in projs) or \
-            '<div class="card empty">📭 ɴᴏ ᴘʀᴏᴊᴇᴄᴛs ʏᴇᴛ — <a href="/upload">ᴜᴘʟᴏᴀᴅ ɴᴏᴡ</a></div>'
-    upload_disabled = "" if cfg["upload_enabled"] else "disabled"
-    upload_note = "" if cfg["upload_enabled"] else \
-        '<div class="muted" style="margin-top:6px">⛔ Upload system is currently disabled by admin.</div>'
-    body = f"""
-    <div class="container">
-    <div class="grid g4" style="margin-bottom:20px">
-      <div class="stat"><div class="v">{len(projs)}</div><div class="l">ᴛᴏᴛᴀʟ ᴘʀᴏᴊᴇᴄᴛs</div></div>
-      <div class="stat"><div class="v">{running}</div><div class="l">ʀᴜɴɴɪɴɢ</div></div>
-      <div class="stat"><div class="v">{pending}</div><div class="l">ᴘᴇɴᴅɪɴɢ</div></div>
-      <div class="stat"><div class="v">{approved}</div><div class="l">ᴀᴘᴘʀᴏᴠᴇᴅ</div></div>
-    </div>
-    <div class="grid g4" style="margin-bottom:20px">
-      <div class="stat"><div class="v">{rejected}</div><div class="l">ʀᴇᴊᴇᴄᴛᴇᴅ</div></div>
-      <div class="stat"><div class="v">{cpu:.1f}%</div><div class="l">ᴄᴘᴜ</div></div>
-      <div class="stat"><div class="v">{ram:.1f}%</div><div class="l">ʀᴀᴍ</div></div>
-      <div class="stat"><div class="v">{storage/1024/1024:.1f}ᴍʙ</div><div class="l">sᴛᴏʀᴀɢᴇ</div></div>
-    </div>
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
-      <h2>📦 ᴍʏ ᴘʀᴏᴊᴇᴄᴛs</h2>
-      <div><a href="/upload" class="btn" {upload_disabled}>+ ᴜᴘʟᴏᴀᴅ ɴᴇᴡ ʙᴏᴛ</a></div>
-    </div>
-    {upload_note}
-    <div>{cards}</div>
-    <h2 style="margin-top:30px">📋 sᴜʙᴍɪssɪᴏɴ ʜɪsᴛᴏʀʏ</h2>
-    <div class="card">
-      <div style="overflow-x:auto"><table>
-        <tr><th>ɪᴅ</th><th>ᴘʀᴏᴊᴇᴄᴛ</th><th>sᴜʙᴍɪᴛᴛᴇᴅ</th>
-          <th>ᴀᴘᴘʀᴏᴠᴀʟ</th><th>ᴅᴇᴘʟᴏʏ</th><th></th></tr>
-        {''.join(f'''<tr>
-          <td>#{p["id"]}</td>
-          <td>{esc(p["name"])}<br><span class="muted mono">{esc(p["original_filename"] or "")}</span></td>
-          <td class="muted mono">{(p["submitted_at"] or p["created_at"] or "")[:16]}</td>
-          <td>{approval_badge(p["approval_status"])}</td>
-          <td><span class="badge {"running" if manager.is_alive(p["id"]) else "stopped"}">{(p["status"] or "stopped").upper()}</span></td>
-          <td><a href="/project/{p["id"]}" class="btn sm ghost">ᴠɪᴇᴡ</a></td>
-        </tr>''' for p in projs) or '<tr><td colspan="6" class="empty">ɴᴏ sᴜʙᴍɪssɪᴏɴs ʏᴇᴛ</td></tr>'}
-      </table></div>
-    </div>
+        st_info = manager.stats(p["id"])
+        alive = st_info["alive"]
+        appr = p["approval_status"] or "pending"
+        can_start = (not alive and appr == "approved" and active)
+        cards += f"""
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px">
+            <div>
+              <div style="font-size:17px;font-weight:700">
+                {esc(p['name'])}
+                <span class="badge {appr}">{appr.upper()}</span>
+                <span class="badge {'running' if alive else 'stopped'}">{'● LIVE' if alive else '● STOPPED'}</span>
+                <span class="badge {p['pkg_status'] or 'pending'}">PKGS: {(p['pkg_status'] or 'pending').upper()}</span>
+              </div>
+              <div class="muted mono" style="margin-top:6px">
+                Entry: {esc(p['entry_point'] or '—')} • RAM: {st_info['ram_mb']} MB • CPU: {st_info['cpu']}% • Uptime: {st_info['uptime']}
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn sm ok" onclick="startP({p['id']})" {'' if can_start else 'disabled'}>▶ Start</button>
+              <button class="btn sm ghost" onclick="stopP({p['id']})" {'' if alive else 'disabled'}>⏹ Stop</button>
+              <a class="btn sm" href="/project/{p['id']}">⚙ Manage & Files</a>
+            </div>
+          </div>
+        </div>"""
+
+    if not cards:
+        cards = '<div class="card" style="text-align:center;padding:40px">📭 No bots yet. <a href="/upload">Upload your first bot!</a></div>'
+
+    body = f"""<div class="container">
+      {plan_banner}
+      <div class="grid g4" style="margin-bottom:20px">
+        <div class="stat"><div class="v">{esc(u['plan'].upper())}</div><div class="l">Plan (Exp: {exp_str})</div></div>
+        <div class="stat"><div class="v">{len(projs)} / {u['max_projects']}</div><div class="l">Bot Slots</div></div>
+        <div class="stat"><div class="v">{sum(1 for p in projs if manager.is_alive(p['id']))}</div><div class="l">Live Bots</div></div>
+        <div class="stat"><div class="v"><a href="/plans" style="font-size:16px">Upgrade ↗</a></div><div class="l">Subscription</div></div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+        <h2>📦 My Bots</h2>
+        <a href="/upload" class="btn">+ Upload New Bot</a>
+      </div>
+      {cards}
     </div>"""
     js = """
-    async function startP(id){try{await api('POST','/api/project/'+id+'/start');
-      toast('sᴛᴀʀᴛɪɴɢ...');setTimeout(()=>location.reload(),800);}catch(e){toast(e.message,'err');}}
-    async function stopP(id){if(!await confirmBox('sᴛᴏᴘ ᴛʜɪs ᴘʀᴏᴊᴇᴄᴛ?'))return;
-      try{await api('POST','/api/project/'+id+'/stop');toast('sᴛᴏᴘᴘᴇᴅ');
-      setTimeout(()=>location.reload(),600);}catch(e){toast(e.message,'err');}}
-    async function delP(id){if(!await confirmBox('ᴅᴇʟᴇᴛᴇ ᴘᴇʀᴍᴀɴᴇɴᴛʟʏ?'))return;
-      try{await api('DELETE','/api/project/'+id);toast('ᴅᴇʟᴇᴛᴇᴅ');
-      setTimeout(()=>location.reload(),400);}catch(e){toast(e.message,'err');}}"""
+    async function startP(id){try{await api('POST','/api/project/'+id+'/start');toast('Starting...');setTimeout(()=>location.reload(),800);}catch(e){toast(e.message,'err');}}
+    async function stopP(id){try{await api('POST','/api/project/'+id+'/stop');toast('Stopped');setTimeout(()=>location.reload(),600);}catch(e){toast(e.message,'err');}}
+    """
     return page("Dashboard", body, user=u, extra_js=js)
 
 
-def render_proj_card(p):
-    alive = manager.is_alive(p["id"])
-    appr = p["approval_status"] or "pending"
-    st = "running" if alive else (p["status"] or "stopped")
-    badge_appr = approval_badge(appr)
-    start_dis = "" if (not alive and appr == "approved") else "disabled"
-    stop_dis = "" if alive else "disabled"
-    hint = approval_hint(appr, p["rejection_reason"])
-    return f"""
-    <div class="card">
-      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px">
-        <div>
-          <div style="font-size:17px;font-weight:700">{esc(p['name'])} {badge_appr}
-            <span class="badge {st}">● {st.upper()}</span></div>
-          <div class="muted">{esc(p['description'] or '')}</div>
-          <div class="muted mono" style="margin-top:6px">ᴇɴᴛʀʏ: {esc(p['entry_point'] or '—')} · ᴘɪᴅ: {p['pid'] or '—'}</div>
-          <div class="muted" style="margin-top:6px;font-size:12px">{esc(hint)}</div>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn sm ok" onclick="startP({p['id']})" {start_dis}>▶ sᴛᴀʀᴛ</button>
-          <button class="btn sm ghost" onclick="stopP({p['id']})" {stop_dis}>⏹ sᴛᴏᴘ</button>
-          <a class="btn sm ghost" href="/project/{p['id']}">⚙ ᴍᴀɴᴀɢᴇ</a>
-          <button class="btn sm danger" onclick="delP({p['id']})">🗑</button>
-        </div>
-      </div>
-    </div>"""
-
-
 # ─────────────────────────────────────────────────────────────────────────────
-# UPLOAD
+# UPLOAD + AUTO PACKAGE DETECTION
 # ─────────────────────────────────────────────────────────────────────────────
 @app.route("/upload")
 @login_required
 def page_upload():
     u = current_user()
     cfg = upload_config()
-    db = get_db()
-    total_projects = db.execute("SELECT COUNT(*) c FROM projects WHERE user_id=?", (u["id"],)).fetchone()["c"]
-    pending_count = db.execute(
-        "SELECT COUNT(*) c FROM projects WHERE user_id=? AND approval_status='pending'",
-        (u["id"],)).fetchone()["c"]
-    disabled_msg = ""
-    disabled_attr = ""
-    if not cfg["upload_enabled"]:
-        disabled_msg = "⛔ 𝐔𝐩𝐥𝐨𝐚𝐝 𝐒𝐲𝐬𝐭𝐞𝐦 𝐎𝐅𝐅 — uploads are currently disabled by the administrator."
-        disabled_attr = "disabled"
-    elif total_projects == 0 and not cfg["new_user_upload"]:
-        disabled_msg = "⛔ New user uploads are disabled by the administrator."
-        disabled_attr = "disabled"
-    elif total_projects > 0 and not cfg["existing_user_upload"]:
-        disabled_msg = "⛔ Existing user uploads are disabled by the administrator."
-        disabled_attr = "disabled"
-    elif pending_count >= cfg["pending_limit"]:
-        disabled_msg = f"⛔ You have {pending_count} pending submissions (limit {cfg['pending_limit']}). Wait for approval."
-        disabled_attr = "disabled"
-    accept = []
-    if cfg["python_enabled"]: accept.append(".py")
-    if cfg["zip_enabled"]: accept.append(".zip")
-    accept_attr = ",".join(accept) if accept else ".py,.zip"
-    accept_label = " ᴏʀ ".join(accept) if accept else "ɴᴏ ғᴏʀᴍᴀᴛs ᴀʟʟᴏᴡᴇᴅ"
-    body = f"""
-    <div class="container">
-    <div class="card">
-      <h2>📤 𝐏ʟᴇᴀsᴇ 𝐔ᴘʟᴏᴀᴅ 𝐘ᴏᴜʀ 𝐅ɪʟᴇ</h2>
-      <div class="muted" style="margin-bottom:14px">
-        sᴜʙᴍɪᴛ .ᴘʏ ᴏʀ .ᴢɪᴘ. ᴀᴅᴍɪɴ ᴀᴘᴘʀᴏᴠᴀʟ ɪs ʀᴇǫᴜɪʀᴇᴅ ʙᴇғᴏʀᴇ ᴅᴇᴘʟᴏʏ.
-      </div>
-      {f'<div class="card" style="background:rgba(255,69,101,.08);border-color:rgba(255,69,101,.3);color:var(--err)">{esc(disabled_msg)}</div>' if disabled_msg else ''}
-      <div style="margin-top:16px"><label class="muted">𝐏ʀᴏᴊᴇᴄᴛ 𝐍ᴀᴍᴇ</label>
-        <input id="n" placeholder="My Awesome Bot" {disabled_attr}></div>
-      <div style="margin-top:12px"><label class="muted">𝐃ᴇsᴄʀɪᴘᴛɪᴏɴ (ᴏᴘᴛɪᴏɴᴀʟ)</label>
-        <input id="d" placeholder="What does your bot do?" {disabled_attr}></div>
-      <div style="margin-top:16px"><label class="muted">𝐒ᴇʟᴇᴄᴛ 𝐅ɪʟᴇ ({accept_label})</label>
-        <div class="drop" id="drop" onclick="document.getElementById('f').click()">
-          <div style="font-size:36px">📁</div>
-          <div style="margin-top:8px;font-weight:600">𝐃ʀᴀɢ & 𝐃ʀᴏᴘ ᴏʀ 𝐂ʟɪᴄᴋ</div>
-          <div class="muted">{accept_label} — ᴍᴀx {cfg['max_upload_mb']}MB</div>
-          <div id="fname" style="margin-top:10px;color:var(--cyan);font-weight:600"></div>
-          <div class="progress" id="prog" style="display:none"><div class="bar" id="bar"></div></div>
+    body = f"""<div class="container"><div class="card">
+      <h2>📤 Upload Bot (.py or .zip)</h2>
+      <p class="muted" style="margin-bottom:14px">Required packages (OCR, Pyrogram, Telebot, Requests, etc.) are detected and installed automatically!</p>
+      <div><label class="muted">Bot Name</label><input id="n" placeholder="My Telegram Bot"></div>
+      <div style="margin-top:12px"><label class="muted">Description</label><input id="d" placeholder="Optional description"></div>
+      <div style="margin-top:14px">
+        <div class="drop" onclick="document.getElementById('f').click()">
+          <div style="font-size:32px">📁</div>
+          <div style="font-weight:600;margin-top:6px">Click to select .py or .zip file</div>
+          <div class="muted">Max {cfg['max_upload_mb']} MB</div>
+          <div id="fname" style="margin-top:8px;color:var(--cyan);font-weight:700"></div>
         </div>
-        <input type="file" id="f" accept="{accept_attr}" style="display:none">
+        <input type="file" id="f" accept=".py,.zip" style="display:none" onchange="pick(this.files[0])">
       </div>
-      <button class="btn" style="width:100%;margin-top:20px;justify-content:center"
-        onclick="up(event)" {disabled_attr}>⚡ 𝐔ᴘʟᴏᴀᴅ & 𝐒ᴜʙᴍɪᴛ</button>
-    </div>
-    <div class="card">
-      <h2>📜 𝐔ᴘʟᴏᴀᴅ 𝐇ɪsᴛᴏʀʏ</h2>
-      <div style="overflow-x:auto"><table>
-        <tr><th>ɪᴅ</th><th>ɴᴀᴍᴇ</th><th>ғɪʟᴇ</th><th>sɪᴢᴇ</th><th>ᴛɪᴍᴇ</th><th>sᴛᴀᴛᴜs</th></tr>
-        {render_upload_history(u["id"])}
-      </table></div>
-    </div>
-    </div>"""
-    js = f"""
-    const CFG = {json.dumps(cfg)};
+      <button class="btn" style="width:100%;margin-top:18px;justify-content:center" onclick="up(this)">⚡ Upload & Auto-Setup</button>
+    </div></div>"""
+    js = """
     let file=null;
-    const drop=document.getElementById('drop');
-    const inp=document.getElementById('f');
-    ['dragover','dragenter'].forEach(e=>drop.addEventListener(e,ev=>{{
-      ev.preventDefault();drop.classList.add('over');}}));
-    drop.addEventListener('dragleave',()=>drop.classList.remove('over'));
-    drop.addEventListener('drop',ev=>{{
-      ev.preventDefault();drop.classList.remove('over');
-      if(ev.dataTransfer.files[0])pick(ev.dataTransfer.files[0]);}});
-    inp.onchange=e=>{{if(e.target.files[0])pick(e.target.files[0]);}};
-    function pick(f){{
-      const ext='.'+f.name.split('.').pop().toLowerCase();
-      if(ext==='.py' && !CFG.python_enabled)return toast('.ᴘʏ ᴜᴘʟᴏᴀᴅs ᴀʀᴇ ᴅɪsᴀʙʟᴇᴅ','err');
-      if(ext==='.zip' && !CFG.zip_enabled)return toast('.ᴢɪᴘ ᴜᴘʟᴏᴀᴅs ᴀʀᴇ ᴅɪsᴀʙʟᴇᴅ','err');
-      if(ext!=='.py' && ext!=='.zip')return toast('ᴏɴʟʏ .ᴘʏ ᴏʀ .ᴢɪᴘ','err');
-      if(f.size>CFG.max_upload_mb*1024*1024)return toast('ᴛᴏᴏ ʟᴀʀɢᴇ (ᴍᴀx '+CFG.max_upload_mb+'ᴍʙ)','err');
-      file=f;
-      document.getElementById('fname').textContent='📎 '+f.name+' ('+(f.size/1024).toFixed(1)+' ᴋʙ)';
-    }}
-    async function up(e){{
-      const n=document.getElementById('n').value.trim();
-      const d=document.getElementById('d').value.trim();
-      if(!n)return toast('ɴᴀᴍᴇ ʀᴇǫᴜɪʀᴇᴅ','err');
-      if(!file)return toast('sᴇʟᴇᴄᴛ ᴀ ғɪʟᴇ','err');
-      const btn=e.target;btn.disabled=true;btn.textContent='ᴜᴘʟᴏᴀᴅɪɴɢ...';
-      const prog=document.getElementById('prog'),bar=document.getElementById('bar');
-      prog.style.display='block';
-      try{{
-        const fd=new FormData();
-        fd.append('file',file);fd.append('name',n);fd.append('description',d);
-        fd.append('_csrf',document.querySelector('meta[name="csrf"]').content);
-        await new Promise((resolve,reject)=>{{
-          const xhr=new XMLHttpRequest();
-          xhr.open('POST','/api/project/create');
-          xhr.upload.onprogress=ev=>{{
-            if(ev.lengthComputable){{const pct=(ev.loaded/ev.total*100);
-              bar.style.width=pct+'%';}}}};
-          xhr.onload=()=>{{try{{const j=JSON.parse(xhr.responseText);
-            if(xhr.status>=200&&xhr.status<300)resolve(j);
-            else reject(new Error(j.error||('HTTP '+xhr.status)));
-          }}catch(e){{reject(e);}}}};
-          xhr.onerror=()=>reject(new Error('network error'));
-          xhr.send(fd);
-        }});
-        bar.style.width='100%';
-        toast('ᴜᴘʟᴏᴀᴅᴇᴅ! awaiting admin approval');
-        setTimeout(()=>location.href='/dashboard',900);
-      }}catch(err){{toast(err.message,'err');btn.disabled=false;
-        btn.textContent='⚡ 𝐔ᴘʟᴏᴀᴅ & 𝐒ᴜʙᴍɪᴛ';}}
-    }}"""
-    return page("Upload", body, user=u, extra_js=js)
-
-
-def render_upload_history(user_id):
-    rows = get_db().execute(
-        "SELECT id,name,original_filename,upload_size,submitted_at,created_at,approval_status "
-        "FROM projects WHERE user_id=? ORDER BY id DESC LIMIT 50", (user_id,)).fetchall()
-    if not rows:
-        return '<tr><td colspan="6" class="empty">ɴᴏ ᴜᴘʟᴏᴀᴅs ʏᴇᴛ</td></tr>'
-    out = []
-    for r in rows:
-        size_kb = (r["upload_size"] or 0) / 1024
-        out.append(
-            f'<tr><td>#{r["id"]}</td><td>{esc(r["name"])}</td>'
-            f'<td class="mono">{esc(r["original_filename"] or "—")}</td>'
-            f'<td>{size_kb:.1f} ᴋʙ</td>'
-            f'<td class="muted mono">{(r["submitted_at"] or r["created_at"] or "")[:16]}</td>'
-            f'<td>{approval_badge(r["approval_status"])}</td></tr>')
-    return "".join(out)
+    function pick(f){if(f){file=f;document.getElementById('fname').textContent='📎 '+f.name;}}
+    async function up(btn){
+      const n=document.getElementById('n').value.trim(), d=document.getElementById('d').value.trim();
+      if(!n||!file) return toast('Name and file required','err');
+      btn.disabled=true; btn.textContent='Uploading & scanning...';
+      const fd=new FormData();
+      fd.append('file',file); fd.append('name',n); fd.append('description',d);
+      fd.append('_csrf',document.querySelector('meta[name="csrf"]').content);
+      try{
+        const r=await fetch('/api/project/create',{method:'POST',body:fd});
+        const j=await r.json();
+        if(!r.ok) throw new Error(j.error||'Failed');
+        toast('Uploaded! Detected '+j.detected_packages.length+' packages.');
+        setTimeout(()=>location.href='/project/'+j.project_id,900);
+      }catch(e){toast(e.message,'err');btn.disabled=false;btn.textContent='⚡ Upload & Auto-Setup';}
+    }"""
+    return page("Upload Bot", body, user=u, extra_js=js)
 
 
 @app.route("/api/project/create", methods=["POST"])
@@ -1542,139 +1681,81 @@ def api_create_project():
     db = get_db()
     cfg = upload_config()
     if not cfg["upload_enabled"] and not u["is_admin"]:
-        return jsonify({"error": "Upload system is currently disabled"}), 403
-    total_projects = db.execute("SELECT COUNT(*) c FROM projects WHERE user_id=?",
-                               (u["id"],)).fetchone()["c"]
-    if total_projects == 0 and not cfg["new_user_upload"] and not u["is_admin"]:
-        return jsonify({"error": "New user uploads are disabled"}), 403
-    if total_projects > 0 and not cfg["existing_user_upload"] and not u["is_admin"]:
-        return jsonify({"error": "Existing user uploads are disabled"}), 403
-    if total_projects >= cfg["max_projects"] and not u["is_admin"]:
-        return jsonify({"error": f"project limit reached ({cfg['max_projects']})"}), 400
-    pending_count = db.execute(
-        "SELECT COUNT(*) c FROM projects WHERE user_id=? AND approval_status='pending'",
-        (u["id"],)).fetchone()["c"]
-    if pending_count >= cfg["pending_limit"] and not u["is_admin"]:
-        return jsonify({"error": f"pending submission limit reached ({cfg['pending_limit']})"}), 400
-    name = (request.form.get("name") or "").strip()
+        return jsonify({"error": "Uploads currently disabled by admin"}), 403
+    if not is_user_plan_active(u):
+        return jsonify({"error": "Your plan has expired. Please renew first."}), 403
+    count = db.execute("SELECT COUNT(*) c FROM projects WHERE user_id=?", (u["id"],)).fetchone()["c"]
+    if count >= u["max_projects"] and not u["is_admin"]:
+        return jsonify({"error": f"Bot slot limit reached ({u['max_projects']}). Upgrade your plan!"}), 400
+
+    name = (request.form.get("name") or "").strip()[:100]
     desc = (request.form.get("description") or "").strip()[:500]
-    if not name or len(name) > 100:
-        return jsonify({"error": "invalid name"}), 400
     f = request.files.get("file")
-    if not f or not f.filename:
-        return jsonify({"error": "no file"}), 400
-    fn_lower = f.filename.lower()
-    is_py = fn_lower.endswith(".py")
-    is_zip = fn_lower.endswith(".zip")
-    if is_py and not cfg["python_enabled"]:
-        return jsonify({"error": ".py uploads are disabled"}), 403
-    if is_zip and not cfg["zip_enabled"]:
-        return jsonify({"error": ".zip uploads are disabled"}), 403
-    if not (is_py or is_zip):
-        return jsonify({"error": "only .py or .zip"}), 400
-    token = uuid.uuid4().hex[:12]
-    proj_dir = PROJECTS_DIR / f"{u['id']}_{token}"
+    if not name or not f or not f.filename:
+        return jsonify({"error": "Name and file required"}), 400
+    fn = f.filename.lower()
+    if not (fn.endswith(".py") or fn.endswith(".zip")):
+        return jsonify({"error": "Only .py or .zip allowed"}), 400
+
+    proj_dir = PROJECTS_DIR / f"{u['id']}_{uuid.uuid4().hex[:10]}"
     proj_dir.mkdir(parents=True, exist_ok=True)
     tmp = proj_dir / "_upload"
-    file_size = 0
     try:
         f.save(str(tmp))
-        file_size = tmp.stat().st_size
-        if file_size > cfg["max_upload_mb"] * 1024 * 1024:
-            shutil.rmtree(proj_dir, ignore_errors=True)
-            return jsonify({"error": f"file too large (max {cfg['max_upload_mb']}MB)"}), 400
-        if is_zip:
-            try:
-                safe_extract_zip(tmp, proj_dir)
-            except zipfile.BadZipFile:
-                shutil.rmtree(proj_dir, ignore_errors=True)
-                return jsonify({"error": "invalid ZIP"}), 400
-            except ValueError as e:
-                shutil.rmtree(proj_dir, ignore_errors=True)
-                return jsonify({"error": str(e)}), 400
+        fsize = tmp.stat().st_size
+        if fn.endswith(".zip"):
+            safe_extract_zip(tmp, proj_dir)
             tmp.unlink()
         else:
             shutil.move(str(tmp), str(proj_dir / "main.py"))
+
         entry = detect_entry(proj_dir)
         if not entry:
             shutil.rmtree(proj_dir, ignore_errors=True)
-            return jsonify({"error": "no entry point (main.py/bot.py/app.py/run.py/index.py)"}), 400
-        mode = cfg["effective_mode"]
-        is_admin_upload = bool(u["is_admin"])
-        if is_admin_upload:
-            approval_status = "approved"
-        elif mode == "auto":
-            approval_status = "approved"
-        else:
-            approval_status = "pending"
-        try:
-            cur = db.execute(
-                "INSERT INTO projects(user_id,name,description,entry_point,directory,"
-                "approval_status,original_filename,upload_size,submitted_at,file_ext,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (u["id"], name, desc, entry, str(proj_dir), approval_status,
-                 f.filename, file_size, now_iso(),
-                 "zip" if is_zip else "py", now_iso()))
-            pid = cur.lastrowid
-        except sqlite3.OperationalError as e:
-            shutil.rmtree(proj_dir, ignore_errors=True)
-            return jsonify({"error": f"DB insert failed: {e}"}), 500
+            return jsonify({"error": "No entry Python file found (e.g., bot.py or main.py)"}), 400
+
+        sec_warnings = scan_dangerous_code(proj_dir)
+        notes = "; ".join(sec_warnings) if sec_warnings else "Clean scan"
+        appr = "approved" if (u["is_admin"] or cfg["effective_mode"] == "auto") else "pending"
+
+        cur = db.execute(
+            "INSERT INTO projects(user_id,name,description,entry_point,directory,approval_status,"
+            "review_notes,original_filename,upload_size,submitted_at,file_ext,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (u["id"], name, desc, entry, str(proj_dir), appr, notes, f.filename, fsize, now_iso(),
+             "zip" if fn.endswith(".zip") else "py", now_iso())
+        )
+        pid = cur.lastrowid
         packages = resolve_packages(proj_dir)
         for pkg in packages:
             db.execute("INSERT INTO project_packages(project_id,package) VALUES(?,?)", (pid, pkg))
-        db.execute("INSERT INTO deployment_logs(project_id,user_id,action,detail,success,created_at) VALUES(?,?,?,?,?,?)",
-                  (pid, u["id"], "upload",
-                   f"file={f.filename}, entry={entry}, pkgs={len(packages)}, approval={approval_status}",
-                   1, now_iso()))
-        log_approval(pid, None, None, approval_status,
-                     "auto-approved" if approval_status == "approved" else "submitted",
-                     cursor=db)
         db.commit()
-        if approval_status == "pending":
-            tg_notify(
-                f"<blockquote>📤 <b>𝐍𝐄𝐖 𝐏𝐑𝐎𝐉𝐄𝐂𝐓 𝐒𝐔𝐁𝐌𝐈𝐒𝐒𝐈𝐎𝐍</b>\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"👤 ᴜsᴇʀ: @{esc(u['username'])}\n"
-                f"📦 ᴘʀᴏᴊᴇᴄᴛ: {esc(name)}\n"
-                f"🆔 ᴘʀᴏᴊᴇᴄᴛ ɪᴅ: #{pid}\n"
-                f"📄 ғɪʟᴇ: {esc(f.filename)}\n"
-                f"📊 sᴛᴀᴛᴜs: ᴘᴇɴᴅɪɴɢ\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"⚡ ᴀᴡᴀɪᴛɪɴɢ ᴀᴅᴍɪɴ ʀᴇᴠɪᴇᴡ</blockquote>")
+
+        if appr == "approved" and cfg["auto_install"]:
+            manager.auto_install_background(pid)
         else:
-            tg_notify(f"<blockquote>📤 <b>𝐍𝐄𝐖 𝐏𝐑𝐎𝐉𝐄𝐂𝐓 (ᴀᴜᴛᴏ-ᴀᴘᴘʀᴏᴠᴇᴅ)</b>\n"
-                      f"👤 {esc(u['username'])} · 📦 #{pid} {esc(name)}</blockquote>")
-            tg_notify_user(u["id"],
-                f"<blockquote>✅ <b>𝐘𝐨𝐮𝐫 𝐏𝐫𝐨𝐣𝐞𝐜𝐭 𝐈𝐬 𝐀𝐩𝐩𝐫𝐨𝐯𝐞𝐝</b>\n"
-                f"📦 {esc(name)} (#{pid})\n"
-                f"🚀 ᴅᴇᴘʟᴏʏᴍᴇɴᴛ ᴀᴠᴀɪʟᴀʙʟᴇ.</blockquote>")
-        return jsonify({"ok": True, "project_id": pid, "entry_point": entry,
-                        "detected_packages": packages, "approval_status": approval_status})
+            tg_notify(
+                f"🟡 <b>NEW BOT APPROVAL NEEDED (#{pid})</b>\n"
+                f"👤 User: @{esc(u['username'])}\n"
+                f"📦 Bot: <b>{esc(name)}</b>\n"
+                f"🔍 Scan: {esc(notes)}\n"
+                f"Send /admin in Telegram to approve!"
+            )
+        return jsonify({"ok": True, "project_id": pid, "detected_packages": packages})
     except Exception as e:
         shutil.rmtree(proj_dir, ignore_errors=True)
-        tb = traceback.format_exc()
-        print("=" * 70); print("UPLOAD ERROR"); print("=" * 70)
-        print(tb); print("=" * 70)
-        return jsonify({"error": f"upload failed: {type(e).__name__}: {e}"}), 500
+        return jsonify({"error": str(e)}), 500
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# PROJECT MANAGER
+# PROJECT MANAGER (Live Console + In-Browser File Editor + Explorer + Env)
 # ─────────────────────────────────────────────────────────────────────────────
-def own_project(pid, admin_ok=True):
+def own_project(pid):
     u = current_user()
-    db = get_db()
-    p = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+    p = get_db().execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
     if not p: abort(404)
-    if p["user_id"] != u["id"] and not (admin_ok and u["is_admin"]):
-        abort(403)
+    if p["user_id"] != u["id"] and not u["is_admin"]: abort(403)
     return p
-
-
-def assert_deployable(p):
-    status = p["approval_status"] or "pending"
-    if status != "approved":
-        raise PermissionError(f"Project approval required (current: {status})")
 
 
 @app.route("/project/<int:pid>")
@@ -1685,160 +1766,169 @@ def page_project(pid):
     db = get_db()
     pkgs = db.execute("SELECT * FROM project_packages WHERE project_id=?", (pid,)).fetchall()
     envs = db.execute("SELECT * FROM env_vars WHERE project_id=?", (pid,)).fetchall()
-    files = sorted([str(x.relative_to(p["directory"])) for x in Path(p["directory"]).rglob("*") if x.is_file()])
-    alive = manager.is_alive(pid)
+    files = sorted([
+        str(x.relative_to(p["directory"]))
+        for x in Path(p["directory"]).rglob("*")
+        if x.is_file() and "__pycache__" not in x.parts
+    ])
+    st_info = manager.stats(pid)
+    alive = st_info["alive"]
     appr = p["approval_status"] or "pending"
-    st = "running" if alive else (p["status"] or "stopped")
-    deployable = (appr == "approved")
-    deploy_lock = "" if deployable else "disabled"
-    hint = approval_hint(appr, p["rejection_reason"])
+    can_run = (appr == "approved" and is_user_plan_active(u))
+
     pkg_rows = "".join(
         f'<tr><td class="mono">{esc(r["package"])}</td>'
-        f'<td>{"✓" if r["installed"] else "✗"}</td>'
+        f'<td>{"✅ Installed" if r["installed"] else "⏳ Pending"}</td>'
         f'<td><button class="btn sm danger" onclick="delPkg({r["id"]})">✗</button></td></tr>'
         for r in pkgs
-    ) or '<tr><td colspan="3" class="empty">ɴᴏ ᴘᴀᴄᴋᴀɢᴇs</td></tr>'
+    ) or '<tr><td colspan="3" class="muted">No external packages</td></tr>'
+
     env_rows = "".join(
-        f'<tr><td class="mono">{esc(r["key"])}</td>'
-        f'<td class="mono">{"•" * min(len(r["value"]), 20)}</td>'
+        f'<tr><td class="mono">{esc(r["key"])}</td><td class="mono">••••••••</td>'
         f'<td><button class="btn sm danger" onclick="delEnv({r["id"]})">✗</button></td></tr>'
         for r in envs
-    ) or '<tr><td colspan="3" class="empty">ɴᴏ ᴠᴀʀs</td></tr>'
+    ) or '<tr><td colspan="3" class="muted">No environment variables</td></tr>'
+
     file_rows = "".join(
         f'<tr><td class="mono">{esc(f)}</td>'
-        f'<td><a href="/api/project/{pid}/file?path={esc(f)}">ᴇᴅɪᴛ</a> · '
-        f'<button class="btn sm danger" onclick="delFile(\'{esc(f)}\')">✗</button></td></tr>'
+        f'<td><button class="btn sm ghost" onclick="editFile(\'{esc(f)}\')">✏️ Edit</button> '
+        f'<button class="btn sm danger" onclick="delFile(\'{esc(f)}\')">🗑</button></td></tr>'
         for f in files[:200]
-    ) or '<tr><td colspan="2" class="empty">ɴᴏ ғɪʟᴇs</td></tr>'
-    history = db.execute(
-        "SELECT * FROM approval_history WHERE project_id=? ORDER BY id DESC", (pid,)).fetchall()
-    history_rows = "".join(
-        f'<tr><td class="muted mono">{esc(r["created_at"][:16])}</td>'
-        f'<td>{esc(r["old_status"] or "—")} → <b>{esc(r["new_status"])}</b></td>'
-        f'<td>{esc(r["notes"] or "")}</td></tr>' for r in history
-    ) or '<tr><td colspan="3" class="empty">ɴᴏ ʜɪsᴛᴏʀʏ</td></tr>'
-    body = f"""
-    <div class="container">
-    <div class="card">
-      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px">
-        <div>
-          <h1>{esc(p['name'])} {approval_badge(appr)}
-            <span class="badge {st}">● {st.upper()}</span></h1>
-          <div class="muted">{esc(p['description'] or '')}</div>
-          <div class="muted mono" style="margin-top:6px">ᴇɴᴛʀʏ: {esc(p['entry_point'] or '—')} · ᴘɪᴅ: {p['pid'] or '—'}</div>
-          <div class="muted" style="margin-top:6px">{esc(hint)}</div>
-          {f'<div class="muted" style="margin-top:6px;color:var(--err)">📝 ʀᴇᴊᴇᴄᴛɪᴏɴ: {esc(p["rejection_reason"])}</div>' if p['rejection_reason'] else ''}
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn sm ok" onclick="act('start')" {'' if (not alive and deployable) else 'disabled'}>▶ sᴛᴀʀᴛ</button>
-          <button class="btn sm ghost" onclick="act('stop')" {'' if alive else 'disabled'}>⏹ sᴛᴏᴘ</button>
-          <button class="btn sm ghost" onclick="act('restart')" {deploy_lock}>🔄 ʀᴇsᴛᴀʀᴛ</button>
+    )
+
+    body = f"""<div class="container">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2>{esc(p['name'])} <span class="badge {appr}">{appr.upper()}</span> <span class="badge {'running' if alive else 'stopped'}">{'● LIVE' if alive else '● STOPPED'}</span></h2>
+            <div class="muted mono" style="margin-top:6px">
+              Entry: {esc(p['entry_point'])} • RAM: {st_info['ram_mb']} MB • CPU: {st_info['cpu']}% • Uptime: {st_info['uptime']}
+            </div>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="btn sm ok" onclick="act('start')" {'' if (not alive and can_run) else 'disabled'}>▶ Start</button>
+            <button class="btn sm ghost" onclick="act('stop')" {'' if alive else 'disabled'}>⏹ Stop</button>
+            <button class="btn sm ghost" onclick="act('restart')" {'' if can_run else 'disabled'}>🔄 Restart</button>
+            <button class="btn sm danger" onclick="delProj()">🗑 Delete</button>
+          </div>
         </div>
       </div>
-    </div>
-    <div class="tab">
-      <button class="on" onclick="tab('console',this)">📺 ᴄᴏɴsᴏʟᴇ</button>
-      <button onclick="tab('pkgs',this)">📦 ᴘᴀᴄᴋᴀɢᴇs</button>
-      <button onclick="tab('env',this)">🔐 ᴇɴᴠ</button>
-      <button onclick="tab('files',this)">📁 ғɪʟᴇs</button>
-      <button onclick="tab('history',this)">📋 ᴀᴘᴘʀᴏᴠᴀʟ</button>
-    </div>
-    <div id="p-console" class="pane on"><div class="card">
-      <div style="display:flex;gap:8px;margin-bottom:12px">
-        <button class="btn sm ok" onclick="installAll()" {deploy_lock}>📥 ɪɴsᴛᴀʟʟ ᴀʟʟ ᴘᴀᴄᴋᴀɢᴇs</button>
-        <button class="btn sm ghost" onclick="clearLogs()">🗑 ᴄʟᴇᴀʀ ʟᴏɢs</button>
+
+      <div class="tab">
+        <button class="on" onclick="tab('console',this)">📺 Live Console</button>
+        <button onclick="tab('files',this)">📁 File Manager & Editor</button>
+        <button onclick="tab('pkgs',this)">📦 Auto Packages</button>
+        <button onclick="tab('env',this)">🔐 Env Vars</button>
       </div>
-      <div class="log" id="log">ᴄᴏɴɴᴇᴄᴛɪɴɢ...</div>
-    </div></div>
-    <div id="p-pkgs" class="pane"><div class="card">
-      <table><tr><th>ᴘᴀᴄᴋᴀɢᴇ</th><th>ɪɴsᴛᴀʟʟᴇᴅ</th><th></th></tr>{pkg_rows}</table>
-      <div style="margin-top:12px;display:flex;gap:8px">
-        <input id="newpkg" placeholder="requests==2.31.0" style="flex:1" {deploy_lock}>
-        <button class="btn sm" onclick="addPkg()" {deploy_lock}>+ ᴀᴅᴅ</button>
-      </div>
-      <div class="log" id="pip-log" style="margin-top:12px;display:none"></div>
-    </div></div>
-    <div id="p-env" class="pane"><div class="card">
-      <table><tr><th>ᴋᴇʏ</th><th>ᴠᴀʟᴜᴇ</th><th></th></tr>{env_rows}</table>
-      <div style="margin-top:12px;display:flex;gap:8px">
-        <input id="ek" placeholder="KEY" style="flex:1">
-        <input id="ev" placeholder="value" style="flex:2">
-        <button class="btn sm" onclick="addEnv()">+ ᴀᴅᴅ</button>
-      </div>
-    </div></div>
-    <div id="p-files" class="pane"><div class="card">
-      <table><tr><th>ᴘᴀᴛʜ</th><th></th></tr>{file_rows}</table>
-      <a href="/api/project/{pid}/download" class="btn sm ghost" style="margin-top:12px">⬇ ᴅᴏᴡɴʟᴏᴀᴅ ᴢɪᴘ</a>
-    </div></div>
-    <div id="p-history" class="pane"><div class="card">
-      <table><tr><th>ᴛɪᴍᴇ</th><th>ᴛʀᴀɴsɪᴛɪᴏɴ</th><th>ɴᴏᴛᴇs</th></tr>{history_rows}</table>
-    </div></div>
+
+      <div id="p-console" class="pane on"><div class="card">
+        <div style="display:flex;gap:8px;margin-bottom:10px">
+          <button class="btn sm ok" onclick="installAll()">📥 Re-Install All Packages</button>
+          <button class="btn sm ghost" onclick="clearLogs()">🧹 Clear Logs</button>
+        </div>
+        <div class="log" id="log">Connecting to live bot output...\n</div>
+      </div></div>
+
+      <div id="p-files" class="pane"><div class="card">
+        <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+          <input id="new_fname" placeholder="new_file.py or config.json" style="max-width:260px">
+          <button class="btn sm" onclick="createNewFile()">+ New File</button>
+          <a href="/api/project/{pid}/download" class="btn sm ghost">⬇ Download Project ZIP</a>
+        </div>
+        <table><tr><th>File Path</th><th>Actions</th></tr>{file_rows}</table>
+        <div id="editor-box" style="display:none;margin-top:16px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <b class="mono" id="ed-title" style="color:var(--cyan)"></b>
+            <div style="display:flex;gap:8px">
+              <button class="btn sm ok" onclick="saveFile(false)">💾 Save</button>
+              <button class="btn sm" onclick="saveFile(true)">💾 Save & Restart Bot</button>
+            </div>
+          </div>
+          <textarea id="ed-content" class="code" rows="18"></textarea>
+        </div>
+      </div></div>
+
+      <div id="p-pkgs" class="pane"><div class="card">
+        <table><tr><th>Package</th><th>Status</th><th></th></tr>{pkg_rows}</table>
+        <div style="margin-top:12px;display:flex;gap:8px">
+          <input id="newpkg" placeholder="e.g. pytesseract or pillow" style="flex:1">
+          <button class="btn sm" onclick="addPkg()">+ Add & Install</button>
+        </div>
+      </div></div>
+
+      <div id="p-env" class="pane"><div class="card">
+        <table><tr><th>Key</th><th>Value</th><th></th></tr>{env_rows}</table>
+        <div style="margin-top:12px;display:flex;gap:8px">
+          <input id="ek" placeholder="BOT_TOKEN" style="flex:1">
+          <input id="ev" placeholder="value" style="flex:2">
+          <button class="btn sm" onclick="addEnv()">+ Save Var</button>
+        </div>
+      </div></div>
     </div>"""
+
     js = f"""
+    let currentEditPath='';
     function tab(id,el){{
       document.querySelectorAll('.pane').forEach(x=>x.classList.remove('on'));
       document.querySelectorAll('.tab button').forEach(x=>x.classList.remove('on'));
       document.getElementById('p-'+id).classList.add('on');el.classList.add('on');
     }}
     async function act(a){{
-      try{{await api('POST','/api/project/{pid}/'+a);toast('ᴏᴋ');
-        setTimeout(()=>location.reload(),800);}}catch(e){{toast(e.message,'err');}}
+      try{{await api('POST','/api/project/{pid}/'+a);toast('Done');setTimeout(()=>location.reload(),700);}}
+      catch(e){{toast(e.message,'err');}}
     }}
-    async function installAll(){{
-      const box=document.getElementById('pip-log');box.style.display='block';
-      box.textContent='ᴄʀᴇᴀᴛɪɴɢ ᴠᴇɴᴠ & ɪɴsᴛᴀʟʟɪɴɢ...';
+    async function delProj(){{
+      if(!confirm('Delete this bot permanently?')) return;
+      try{{await api('DELETE','/api/project/{pid}');location.href='/dashboard';}}catch(e){{toast(e.message,'err');}}
+    }}
+    async function editFile(path){{
       try{{
-        const r=await fetch('/api/project/{pid}/install-all',{{
-          method:'POST',headers:{{'X-CSRF-Token':document.querySelector('meta[name="csrf"]').content}}
-        }});
-        if(!r.ok){{const e=await r.json().catch(()=>({{error:'http'+r.status}}));
-          box.textContent='ᴇʀʀᴏʀ: '+(e.error||r.status);return;}}
-        const reader=r.body.getReader();const dec=new TextDecoder();
-        while(true){{const {{done,value}}=await reader.read();if(done)break;
-          box.textContent+=dec.decode(value);box.scrollTop=box.scrollHeight;}}
-        toast('ɪɴsᴛᴀʟʟ ᴄᴏᴍᴘʟᴇᴛᴇ');
-        setTimeout(()=>location.reload(),1500);
-      }}catch(e){{box.textContent='ᴇʀʀᴏʀ: '+e.message;}}
-    }}
-    async function addPkg(){{
-      const p=document.getElementById('newpkg').value.trim();if(!p)return;
-      try{{await api('POST','/api/project/{pid}/package',{{package:p}});
-        toast('ɪɴsᴛᴀʟʟɪɴɢ '+p);setTimeout(()=>location.reload(),3000);
+        const d=await api('GET','/api/project/{pid}/file?path='+encodeURIComponent(path));
+        currentEditPath=path;
+        document.getElementById('ed-title').textContent='Editing: '+path;
+        document.getElementById('ed-content').value=d.content;
+        document.getElementById('editor-box').style.display='block';
+        document.getElementById('editor-box').scrollIntoView({{behavior:'smooth'}});
       }}catch(e){{toast(e.message,'err');}}
     }}
-    async function delPkg(id){{
-      if(!await confirmBox('ʀᴇᴍᴏᴠᴇ ᴘᴀᴄᴋᴀɢᴇ?'))return;
-      try{{await api('DELETE','/api/project/{pid}/package/'+id);location.reload();
+    async function saveFile(restart){{
+      if(!currentEditPath) return;
+      try{{
+        await api('PUT','/api/project/{pid}/file',{{path:currentEditPath,content:document.getElementById('ed-content').value}});
+        toast('File saved!');
+        if(restart) await act('restart');
       }}catch(e){{toast(e.message,'err');}}
     }}
-    async function addEnv(){{
-      const k=document.getElementById('ek').value.trim();
-      const v=document.getElementById('ev').value;
-      if(!k)return toast('ᴋᴇʏ ʀᴇǫᴜɪʀᴇᴅ','err');
-      try{{await api('POST','/api/project/{pid}/env',{{key:k,value:v}});
-        toast('sᴀᴠᴇᴅ');setTimeout(()=>location.reload(),400);
-      }}catch(e){{toast(e.message,'err');}}
-    }}
-    async function delEnv(id){{
-      if(!await confirmBox('ᴅᴇʟᴇᴛᴇ ᴠᴀʀ?'))return;
-      try{{await api('DELETE','/api/project/{pid}/env/'+id);location.reload();
-      }}catch(e){{toast(e.message,'err');}}
+    async function createNewFile(){{
+      const p=document.getElementById('new_fname').value.trim();
+      if(!p) return toast('Enter file name','err');
+      try{{await api('PUT','/api/project/{pid}/file',{{path:p,content:'# New file\\n'}});location.reload();}}
+      catch(e){{toast(e.message,'err');}}
     }}
     async function delFile(path){{
-      if(!await confirmBox('ᴅᴇʟᴇᴛᴇ ғɪʟᴇ?'))return;
-      try{{await api('DELETE','/api/project/{pid}/file?path='+encodeURIComponent(path));
-        location.reload();}}catch(e){{toast(e.message,'err');}}
+      if(!confirm('Delete '+path+'?')) return;
+      try{{await api('DELETE','/api/project/{pid}/file?path='+encodeURIComponent(path));location.reload();}}
+      catch(e){{toast(e.message,'err');}}
     }}
-    async function clearLogs(){{
-      if(!await confirmBox('ᴄʟᴇᴀʀ ʟᴏɢs?'))return;
-      await api('POST','/api/project/{pid}/logs/clear');location.reload();
+    async function installAll(){{
+      try{{await api('POST','/api/project/{pid}/install-all');toast('Installing packages in background...');}}
+      catch(e){{toast(e.message,'err');}}
     }}
-    const es = new EventSource('/api/project/{pid}/logs/stream');
-    es.onmessage = e => {{
-      const box = document.getElementById('log');
-      box.textContent += e.data + '\\n';
-      box.scrollTop = box.scrollHeight;
-      if(box.textContent.length > 50000) box.textContent = box.textContent.slice(-40000);
+    async function addPkg(){{
+      const p=document.getElementById('newpkg').value.trim(); if(!p) return;
+      try{{await api('POST','/api/project/{pid}/package',{{package:p}});toast('Added & installing '+p);setTimeout(()=>location.reload(),1000);}}
+      catch(e){{toast(e.message,'err');}}
+    }}
+    async function delPkg(id){{await api('DELETE','/api/project/{pid}/package/'+id);location.reload();}}
+    async function addEnv(){{
+      const k=document.getElementById('ek').value.trim(), v=document.getElementById('ev').value;
+      try{{await api('POST','/api/project/{pid}/env',{{key:k,value:v}});location.reload();}}catch(e){{toast(e.message,'err');}}
+    }}
+    async function delEnv(id){{await api('DELETE','/api/project/{pid}/env/'+id);location.reload();}}
+    async function clearLogs(){{await api('POST','/api/project/{pid}/logs/clear');document.getElementById('log').textContent='';}}
+    const es=new EventSource('/api/project/{pid}/logs/stream');
+    es.onmessage=e=>{{
+      const b=document.getElementById('log'); b.textContent+=e.data+'\\n'; b.scrollTop=b.scrollHeight;
     }};
     """
     return page(p["name"], body, user=u, extra_js=js)
@@ -1849,26 +1939,20 @@ def page_project(pid):
 def api_start(pid):
     require_csrf()
     p = own_project(pid)
-    try:
-        assert_deployable(p)
-    except PermissionError as e:
-        return jsonify({"error": str(e)}), 403
+    u = current_user()
+    if p["approval_status"] != "approved":
+        return jsonify({"error": "Bot not approved yet"}), 403
+    if not is_user_plan_active(u):
+        return jsonify({"error": "Plan expired"}), 403
     db = get_db()
-    envs = {r["key"]: r["value"] for r in
-           db.execute("SELECT key,value FROM env_vars WHERE project_id=?", (pid,))}
+    envs = {r["key"]: r["value"] for r in db.execute("SELECT key,value FROM env_vars WHERE project_id=?", (pid,))}
     try:
         proc = manager.start(pid, p["directory"], p["entry_point"], envs)
         db.execute("UPDATE projects SET status='running', pid=?, started_at=?, last_error=NULL WHERE id=?",
-                  (proc.pid, now_iso(), pid))
-        db.execute("INSERT INTO deployment_logs(project_id,user_id,action,success,created_at) VALUES(?,?,?,?,?)",
-                  (pid, p["user_id"], "start", 1, now_iso()))
+                   (proc.pid, now_iso(), pid))
         db.commit()
-        return jsonify({"ok": True, "pid": proc.pid})
+        return jsonify({"ok": True})
     except Exception as e:
-        db.execute("INSERT INTO deployment_logs(project_id,user_id,action,detail,success,created_at) VALUES(?,?,?,?,?,?)",
-                  (pid, p["user_id"], "start", str(e)[:300], 0, now_iso()))
-        db.execute("UPDATE projects SET status='failed', last_error=? WHERE id=?", (str(e)[:300], pid))
-        db.commit()
         return jsonify({"error": str(e)}), 500
 
 
@@ -1889,25 +1973,9 @@ def api_stop(pid):
 def api_restart(pid):
     require_csrf()
     p = own_project(pid)
-    try:
-        assert_deployable(p)
-    except PermissionError as e:
-        return jsonify({"error": str(e)}), 403
     manager.stop(pid)
-    time.sleep(0.4)
-    db = get_db()
-    envs = {r["key"]: r["value"] for r in
-           db.execute("SELECT key,value FROM env_vars WHERE project_id=?", (pid,))}
-    try:
-        proc = manager.start(pid, p["directory"], p["entry_point"], envs)
-        db.execute("UPDATE projects SET status='running', pid=?, started_at=?, last_error=NULL WHERE id=?",
-                  (proc.pid, now_iso(), pid))
-        db.commit()
-        return jsonify({"ok": True, "pid": proc.pid})
-    except Exception as e:
-        db.execute("UPDATE projects SET status='failed', last_error=? WHERE id=?", (str(e)[:300], pid))
-        db.commit()
-        return jsonify({"error": str(e)}), 500
+    time.sleep(0.3)
+    return api_start(pid)
 
 
 @app.route("/api/project/<int:pid>", methods=["DELETE"])
@@ -1945,14 +2013,11 @@ def api_log_stream(pid):
                                 chunk = fh.read(size - last_pos[name])
                                 last_pos[name] = size
                                 for line in chunk.splitlines():
-                                    if line.strip():
-                                        yield f"data: {line}\n\n"
-                                        emitted = True
+                                    yield f"data: {line}\n\n"
+                                    emitted = True
                     except Exception: pass
             time.sleep(0.5 if not emitted else 0.05)
-    return Response(stream_with_context(gen()),
-                   mimetype="text/event-stream",
-                   headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return Response(stream_with_context(gen()), mimetype="text/event-stream")
 
 
 @app.route("/api/project/<int:pid>/logs/clear", methods=["POST"])
@@ -1962,9 +2027,7 @@ def api_log_clear(pid):
     own_project(pid)
     for name in ("stdout.log", "stderr.log"):
         f = LOGS_DIR / f"proj_{pid}" / name
-        if f.exists():
-            try: f.write_text("")
-            except Exception: pass
+        if f.exists(): f.write_text("")
     return jsonify({"ok": True})
 
 
@@ -1972,69 +2035,27 @@ def api_log_clear(pid):
 @login_required
 def api_install_all(pid):
     require_csrf()
-    p = own_project(pid)
-    try:
-        assert_deployable(p)
-    except PermissionError as e:
-        return jsonify({"error": str(e)}), 403
+    own_project(pid)
     db = get_db()
-    rows = db.execute("SELECT * FROM project_packages WHERE project_id=?", (pid,)).fetchall()
-    pkgs = [r["package"] for r in rows]
-    def stream():
-        yield f"creating venv...\n"
-        try:
-            manager.ensure_venv(pid)
-        except Exception as e:
-            yield f"ERROR: {e}\n"; return
-        yield f"venv ready\n"
-        if not pkgs:
-            yield "no packages to install\n"; return
-        yield f"installing {len(pkgs)} packages...\n"
-        py = manager.venv_python(pid)
-        try:
-            r = subprocess.Popen([str(py), "-m", "pip", "install", "--upgrade", "pip"],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            for line in r.stdout: yield line
-            r.wait()
-        except Exception as e:
-            yield f"pip upgrade: {e}\n"
-        try:
-            proc = subprocess.Popen([str(py), "-m", "pip", "install", "--no-input",
-                                    "--disable-pip-version-check"] + pkgs,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, env={**os.environ, "PIP_NO_CACHE_DIR": "1"})
-            for line in proc.stdout: yield line
-            rc = proc.wait()
-            ok = rc == 0
-        except Exception as e:
-            yield f"ERROR: {e}\n"; ok = False
-        with db_ctx() as c:
-            if ok:
-                for r in rows:
-                    c.execute("UPDATE project_packages SET installed=1, installed_at=? WHERE id=?",
-                             (now_iso(), r["id"]))
-            c.execute("INSERT INTO deployment_logs(project_id,user_id,action,detail,success,created_at) VALUES(?,?,?,?,?,?)",
-                     (pid, p["user_id"], "pip_install", f"{len(pkgs)} pkgs", int(ok), now_iso()))
-        yield f"\n=== DONE ({'OK' if ok else 'FAILED'}) ===\n"
-    return Response(stream_with_context(stream()), mimetype="text/plain")
+    db.execute("UPDATE project_packages SET installed=0 WHERE project_id=?", (pid,))
+    db.commit()
+    manager.auto_install_background(pid)
+    return jsonify({"ok": True})
 
 
 @app.route("/api/project/<int:pid>/package", methods=["POST"])
 @login_required
 def api_add_pkg(pid):
     require_csrf()
-    p = own_project(pid)
-    try:
-        assert_deployable(p)
-    except PermissionError as e:
-        return jsonify({"error": str(e)}), 403
+    own_project(pid)
     d = request.get_json() or {}
     pkg = (d.get("package") or "").strip()
     if not re.match(r"^[a-zA-Z0-9_.\-=<>!~]+$", pkg):
-        return jsonify({"error": "invalid package"}), 400
+        return jsonify({"error": "Invalid package name"}), 400
     db = get_db()
     db.execute("INSERT INTO project_packages(project_id,package) VALUES(?,?)", (pid, pkg))
     db.commit()
+    manager.auto_install_background(pid)
     return jsonify({"ok": True})
 
 
@@ -2058,7 +2079,7 @@ def api_add_env(pid):
     k = (d.get("key") or "").strip()
     v = d.get("value") or ""
     if not re.match(r"^[A-Z_][A-Z0-9_]{0,63}$", k):
-        return jsonify({"error": "key must be UPPER_SNAKE"}), 400
+        return jsonify({"error": "Key must be UPPER_SNAKE_CASE"}), 400
     db = get_db()
     db.execute("INSERT OR REPLACE INTO env_vars(project_id,key,value) VALUES(?,?,?)", (pid, k, v))
     db.commit()
@@ -2079,7 +2100,7 @@ def api_del_env(pid, eid):
 def safe_join(base, rel):
     target = (Path(base) / rel).resolve()
     if not str(target).startswith(str(Path(base).resolve())):
-        abort(403, "path traversal")
+        abort(403, "Path traversal blocked")
     return target
 
 
@@ -2087,14 +2108,9 @@ def safe_join(base, rel):
 @login_required
 def api_file_get(pid):
     p = own_project(pid)
-    rel = request.args.get("path", "")
-    f = safe_join(p["directory"], rel)
-    if not f.exists() or not f.is_file(): abort(404)
-    if f.stat().st_size > 500_000:
-        return jsonify({"error": "file too large (>500KB)"}), 400
-    try: content = f.read_text(encoding="utf-8", errors="replace")
-    except Exception as e: return jsonify({"error": str(e)}), 500
-    return jsonify({"path": rel, "content": content})
+    f = safe_join(p["directory"], request.args.get("path", ""))
+    if not f.is_file(): abort(404)
+    return jsonify({"content": f.read_text(encoding="utf-8", errors="replace")})
 
 
 @app.route("/api/project/<int:pid>/file", methods=["PUT"])
@@ -2103,15 +2119,10 @@ def api_file_put(pid):
     require_csrf()
     p = own_project(pid)
     d = request.get_json() or {}
-    rel = d.get("path", "")
-    content = d.get("content", "")
-    f = safe_join(p["directory"], rel)
-    try:
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(content, encoding="utf-8")
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    f = safe_join(p["directory"], d.get("path", ""))
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(d.get("content", ""), encoding="utf-8")
+    return jsonify({"ok": True})
 
 
 @app.route("/api/project/<int:pid>/file", methods=["DELETE"])
@@ -2119,13 +2130,9 @@ def api_file_put(pid):
 def api_file_del(pid):
     require_csrf()
     p = own_project(pid)
-    rel = request.args.get("path", "")
-    f = safe_join(p["directory"], rel)
-    try:
-        if f.is_file(): f.unlink()
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    f = safe_join(p["directory"], request.args.get("path", ""))
+    if f.is_file(): f.unlink()
+    return jsonify({"ok": True})
 
 
 @app.route("/api/project/<int:pid>/download")
@@ -2135,11 +2142,10 @@ def api_download(pid):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in Path(p["directory"]).rglob("*"):
-            if f.is_file():
+            if f.is_file() and "__pycache__" not in f.parts:
                 zf.write(f, f.relative_to(p["directory"]))
     buf.seek(0)
-    return send_file(buf, mimetype="application/zip",
-                     as_attachment=True, download_name=f"{p['name']}.zip")
+    return send_file(buf, mimetype="application/zip", as_attachment=True, download_name=f"{p['name']}.zip")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2149,68 +2155,16 @@ def api_download(pid):
 @login_required
 def page_support():
     u = current_user()
-    db = get_db()
-    tickets = db.execute("SELECT * FROM support_tickets WHERE user_id=? ORDER BY id DESC",
-                        (u["id"],)).fetchall()
-    rows = "".join(
-        f'<tr><td>#{r["id"]}</td><td>{esc(r["subject"])}</td>'
-        f'<td><span class="badge {"running" if r["status"]=="open" else "stopped"}">{r["status"]}</span></td>'
-        f'<td><a href="/support/{r["id"]}">ᴠɪᴇᴡ</a></td></tr>' for r in tickets
-    ) or '<tr><td colspan="4" class="empty">ɴᴏ ᴛɪᴄᴋᴇᴛs</td></tr>'
-    body = f"""
-    <div class="container">
-    <div class="card">
-      <h2>🎫 sᴜᴘᴘᴏʀᴛ</h2>
-      <div style="margin-top:12px;display:flex;gap:8px">
-        <input id="s" placeholder="sᴜʙᴊᴇᴄᴛ" style="flex:1">
-        <button class="btn" onclick="newT()">+ ɴᴇᴡ</button>
-      </div>
-    </div>
-    <div class="card">
-      <table><tr><th>ɪᴅ</th><th>sᴜʙᴊᴇᴄᴛ</th><th>sᴛᴀᴛᴜs</th><th></th></tr>{rows}</table>
-    </div>
-    </div>"""
-    js = """
-    async function newT(){
-      const s=document.getElementById('s').value.trim();
-      if(!s)return toast('sᴜʙᴊᴇᴄᴛ ʀᴇǫᴜɪʀᴇᴅ','err');
-      try{const d=await api('POST','/api/support/create',{subject:s});
-        location.href='/support/'+d.ticket_id;}catch(e){toast(e.message,'err');}
+    tickets = get_db().execute("SELECT * FROM support_tickets WHERE user_id=? ORDER BY id DESC", (u["id"],)).fetchall()
+    rows = "".join(f'<tr><td>#{r["id"]}</td><td>{esc(r["subject"])}</td><td>{r["status"]}</td></tr>' for r in tickets)
+    body = f"""<div class="container"><div class="card"><h2>🎫 Support</h2>
+      <div style="display:flex;gap:8px;margin-top:10px"><input id="s" placeholder="Describe your issue..."><button class="btn" onclick="newT()">Send</button></div>
+    </div><div class="card"><table><tr><th>ID</th><th>Issue</th><th>Status</th></tr>{rows}</table></div></div>"""
+    js = """async function newT(){
+      const s=document.getElementById('s').value.trim(); if(!s) return;
+      await api('POST','/api/support/create',{subject:s}); location.reload();
     }"""
     return page("Support", body, user=u, extra_js=js)
-
-
-@app.route("/support/<int:tid>")
-@login_required
-def page_ticket(tid):
-    u = current_user()
-    db = get_db()
-    t = db.execute("SELECT * FROM support_tickets WHERE id=?", (tid,)).fetchone()
-    if not t or (t["user_id"] != u["id"] and not u["is_admin"]): abort(403)
-    msgs = db.execute("SELECT * FROM ticket_messages WHERE ticket_id=? ORDER BY id", (tid,)).fetchall()
-    msg_html = "".join(
-        f'<div class="card" style="background:{"rgba(180,92,255,.1)" if m["is_admin"] else "var(--bg2)"}">'
-        f'<div class="muted">{"👑 ᴀᴅᴍɪɴ" if m["is_admin"] else "ʏᴏᴜ"} · {esc(m["created_at"][:16])}</div>'
-        f'<div style="margin-top:6px;white-space:pre-wrap">{esc(m["message"])}</div></div>'
-        for m in msgs
-    ) or '<div class="empty">ɴᴏ ᴍᴇssᴀɢᴇs</div>'
-    body = f"""
-    <div class="container">
-    <div class="card"><h2>#{tid}: {esc(t['subject'])}</h2>
-      <div class="muted">sᴛᴀᴛᴜs: {t['status']}</div></div>
-    {msg_html}
-    <div class="card">
-      <textarea id="m" placeholder="ᴛʏᴘᴇ ʀᴇᴘʟʏ..." rows="3"></textarea>
-      <button class="btn" style="margin-top:10px" onclick="send()">sᴇɴᴅ →</button>
-    </div>
-    </div>"""
-    js = f"""
-    async function send(){{
-      const m=document.getElementById('m').value.trim();if(!m)return;
-      try{{await api('POST','/api/support/{tid}/message',{{message:m}});location.reload();
-      }}catch(e){{toast(e.message,'err');}}
-    }}"""
-    return page("Ticket", body, user=u, extra_js=js)
 
 
 @app.route("/api/support/create", methods=["POST"])
@@ -2218,77 +2172,31 @@ def page_ticket(tid):
 def api_ticket_create():
     require_csrf()
     u = current_user()
-    d = request.get_json() or {}
-    s = (d.get("subject") or "").strip()[:200]
-    if not s: return jsonify({"error": "subject required"}), 400
+    s = (request.get_json() or {}).get("subject", "").strip()[:200]
     db = get_db()
-    cur = db.execute("INSERT INTO support_tickets(user_id,subject,created_at) VALUES(?,?,?)",
-                    (u["id"], s, now_iso()))
+    db.execute("INSERT INTO support_tickets(user_id,subject,created_at) VALUES(?,?,?)", (u["id"], s, now_iso()))
     db.commit()
-    return jsonify({"ok": True, "ticket_id": cur.lastrowid})
-
-
-@app.route("/api/support/<int:tid>/message", methods=["POST"])
-@login_required
-def api_ticket_msg(tid):
-    require_csrf()
-    u = current_user()
-    db = get_db()
-    t = db.execute("SELECT * FROM support_tickets WHERE id=?", (tid,)).fetchone()
-    if not t or (t["user_id"] != u["id"] and not u["is_admin"]): abort(403)
-    d = request.get_json() or {}
-    m = (d.get("message") or "").strip()
-    if not m: return jsonify({"error": "message required"}), 400
-    db.execute("INSERT INTO ticket_messages(ticket_id,sender_id,is_admin,message,created_at) VALUES(?,?,?,?,?)",
-              (tid, u["id"], int(u["is_admin"]), m, now_iso()))
-    db.commit()
+    tg_notify(f"🎫 Support Ticket from @{esc(u['username'])}: {esc(s)}")
     return jsonify({"ok": True})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# ADMIN PANEL
+# WEB ADMIN PANEL (Approvals, Plans, Users, Backups, Settings)
 # ─────────────────────────────────────────────────────────────────────────────
-ADMIN_NAV = [
-    ("Overview",         "/admin",                "📊"),
-    ("Users Management", "/admin/users",          "👥"),
-    ("Project Management","/admin/projects",      "📦"),
-    ("Upload Approvals", "/admin/approvals",      "🛡️"),
-    ("Pending Requests", "/admin/approvals?status=pending", "🟡"),
-    ("Approved Projects","/admin/approvals?status=approved","🟢"),
-    ("Rejected Projects","/admin/approvals?status=rejected","🔴"),
-    ("Upload Settings",  "/admin/settings",       "⚙️"),
-    ("System Settings",  "/admin/system",         "🔧"),
-    ("Activity Logs",    "/admin/activity",       "📜"),
-    ("Security Logs",    "/admin/security",       "🔐"),
-    ("Telegram Notifications","/admin/telegram",  "📨"),
-]
-
-
-def admin_page(title, content, active_path, user):
-    links = ""
-    for label, href, icon in ADMIN_NAV:
-        on = "on" if href.split("?")[0] == active_path else ""
-        links += f'<a href="{href}" class="{on}"><span>{icon}</span>{esc(label)}</a>'
-    admin_nav = f"""
-    <div class="nav">
-      <span class="brand">⚡ ᴀᴅᴍɪɴ ᴘᴀɴᴇʟ · ᴠ3</span>
-      <div class="spacer"></div>
-      <a href="/dashboard">ᴜsᴇʀ ᴅᴀsʜʙᴏᴀʀᴅ</a>
-      <span class="muted">@{esc(user['username'])}</span>
-      <button class="btn ghost sm" onclick="doLogout()">ʟᴏɢᴏᴜᴛ</button>
-    </div>"""
-    body = f"""
-    <div class="admin-wrap">
-      <div class="admin-side">
-        <div class="sect">Navigation</div>
-        {links}
-      </div>
-      <div class="admin-main">
-        <h1 style="margin-bottom:20px">{title}</h1>
-        {content}
-      </div>
-    </div>"""
-    return page(title, body, user=user, nav_override=admin_nav)
+def admin_layout(title, content, active, user):
+    nav_items = [
+        ("Overview", "/admin", "📊"),
+        ("Bot Approvals", "/admin/approvals", "🛡️"),
+        ("Payments & Plans", "/admin/payments", "💳"),
+        ("Users & Expiry", "/admin/users", "👥"),
+        ("Backups", "/admin/backups", "📦"),
+        ("Settings", "/admin/settings", "⚙️"),
+    ]
+    links = "".join(f'<a href="{h}" class="{"on" if h==active else ""}">{i} {l}</a>' for l, h, i in nav_items)
+    top = f"""<div class="nav"><span class="brand">👑 Admin V4</span><div class="spacer"></div>
+      <a href="/dashboard">User Dashboard</a><button class="btn ghost sm" onclick="doLogout()">Logout</button></div>"""
+    body = f'<div class="admin-wrap"><div class="admin-side">{links}</div><div class="admin-main"><h1 style="margin-bottom:16px">{title}</h1>{content}</div></div>'
+    return page(title, body, user=user, nav_override=top)
 
 
 @app.route("/admin")
@@ -2297,123 +2205,24 @@ def admin_page(title, content, active_path, user):
 def page_admin():
     u = current_user()
     db = get_db()
-    stats = {
-        "users":      db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"],
-        "projects":   db.execute("SELECT COUNT(*) c FROM projects").fetchone()["c"],
-        "pending":    db.execute("SELECT COUNT(*) c FROM projects WHERE approval_status='pending'").fetchone()["c"],
-        "approved":   db.execute("SELECT COUNT(*) c FROM projects WHERE approval_status='approved'").fetchone()["c"],
-        "rejected":   db.execute("SELECT COUNT(*) c FROM projects WHERE approval_status='rejected'").fetchone()["c"],
-        "suspended":  db.execute("SELECT COUNT(*) c FROM users WHERE suspended=1").fetchone()["c"],
-        "uploads":    db.execute("SELECT COUNT(*) c FROM projects").fetchone()["c"],
-    }
-    stats["running"] = len([pid for pid in list(manager.procs) if manager.is_alive(pid)])
-    cpu = ram = disk = 0
-    if PSUTIL:
-        try:
-            cpu = psutil.cpu_percent(0.1); ram = psutil.virtual_memory().percent
-            disk = psutil.disk_usage("/").percent
-        except Exception: pass
+    users_c = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+    projs_c = db.execute("SELECT COUNT(*) c FROM projects").fetchone()["c"]
+    pend_c = db.execute("SELECT COUNT(*) c FROM projects WHERE approval_status='pending'").fetchone()["c"]
+    pay_c = db.execute("SELECT COUNT(*) c FROM payment_requests WHERE status='pending'").fetchone()["c"]
+    live_c = sum(1 for pid in list(manager.procs) if manager.is_alive(pid))
     content = f"""
     <div class="grid g4" style="margin-bottom:20px">
-      <div class="stat"><div class="v">{stats['users']}</div><div class="l">𝐓ᴏᴛᴀʟ 𝐔sᴇʀs</div></div>
-      <div class="stat"><div class="v">{stats['projects']}</div><div class="l">𝐓ᴏᴛᴀʟ 𝐏ʀᴏᴊᴇᴄᴛs</div></div>
-      <div class="stat"><div class="v">{stats['pending']}</div><div class="l">𝐏ᴇɴᴅɪɴɢ 𝐀ᴘᴘʀᴏᴠᴀʟs</div></div>
-      <div class="stat"><div class="v">{stats['approved']}</div><div class="l">𝐀ᴘᴘʀᴏᴠᴇᴅ</div></div>
+      <div class="stat"><div class="v">{users_c}</div><div class="l">Total Users</div></div>
+      <div class="stat"><div class="v">{live_c} / {projs_c}</div><div class="l">Live Bots</div></div>
+      <div class="stat"><div class="v">{pend_c}</div><div class="l">Pending Bots</div></div>
+      <div class="stat"><div class="v">{pay_c}</div><div class="l">Pending Payments</div></div>
     </div>
-    <div class="grid g4" style="margin-bottom:20px">
-      <div class="stat"><div class="v">{stats['rejected']}</div><div class="l">𝐑ᴇᴊᴇᴄᴛᴇᴅ</div></div>
-      <div class="stat"><div class="v">{stats['running']}</div><div class="l">𝐑ᴜɴɴɪɴɢ</div></div>
-      <div class="stat"><div class="v">{stats['suspended']}</div><div class="l">𝐒ᴜsᴘᴇɴᴅᴇᴅ 𝐔sᴇʀs</div></div>
-      <div class="stat"><div class="v">{stats['uploads']}</div><div class="l">𝐓ᴏᴛᴀʟ 𝐔ᴘʟᴏᴀᴅs</div></div>
-    </div>
-    <div class="grid g2">
-      <div class="stat"><div class="v">{cpu:.1f}%</div><div class="l">ᴄᴘᴜ</div></div>
-      <div class="stat"><div class="v">{ram:.1f}%</div><div class="l">ʀᴀᴍ</div></div>
-      <div class="stat"><div class="v">{disk:.1f}%</div><div class="l">ᴅɪsᴋ</div></div>
-    </div>
-    <div style="margin-top:24px;display:flex;gap:10px;flex-wrap:wrap">
-      <a class="btn" href="/admin/approvals?status=pending">🛡️ ʀᴇᴠɪᴇᴡ ᴘᴇɴᴅɪɴɢ ({stats['pending']})</a>
-      <a class="btn ghost" href="/admin/settings">⚙️ ᴜᴘʟᴏᴀᴅ sᴇᴛᴛɪɴɢs</a>
-      <a class="btn ghost" href="/admin/users">👥 ᴜsᴇʀs</a>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      <a href="/admin/approvals" class="btn">🛡️ Review Bots ({pend_c})</a>
+      <a href="/admin/payments" class="btn gold">💳 Approve Payments ({pay_c})</a>
+      <a href="/admin/backups" class="btn ok">📦 Download Full Backup</a>
     </div>"""
-    return admin_page("📊 𝐎ᴠᴇʀᴠɪᴇᴡ", content, "/admin", u)
-
-
-@app.route("/admin/users")
-@login_required
-@admin_required
-def page_admin_users():
-    u = current_user()
-    db = get_db()
-    q = (request.args.get("q") or "").strip()
-    where = "WHERE username LIKE ?" if q else ""
-    args = (f"%{q}%",) if q else ()
-    users = db.execute(f"SELECT * FROM users {where} ORDER BY id DESC LIMIT 500", args).fetchall()
-    rows = "".join(
-        f'<tr><td>{r["id"]}</td><td>{esc(r["username"])}</td><td>{esc(r["email"] or "")}</td>'
-        f'<td>{r["plan"]}</td><td>{"👑" if r["is_admin"] else "—"}</td>'
-        f'<td>{"🚫" if r["suspended"] else "✓"}</td>'
-        f'<td class="mono">{(r["created_at"] or "")[:10]}</td>'
-        f'<td>'
-        f'<button class="btn sm ghost" onclick="susp({r["id"]})">{"ᴜɴsᴜsᴘ" if r["suspended"] else "sᴜsᴘ"}</button> '
-        f'<button class="btn sm ghost" onclick="tgglAdmin({r["id"]})">{"ᴅᴇᴍᴏᴛᴇ" if r["is_admin"] else "ᴘʀᴏᴍᴏᴛᴇ"}</button> '
-        f'<button class="btn sm danger" onclick="delU({r["id"]})">ᴅᴇʟ</button>'
-        f'</td></tr>' for r in users
-    ) or '<tr><td colspan="8" class="empty">ɴᴏ ᴜsᴇʀs</td></tr>'
-    content = f"""
-    <div class="card">
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <input id="q" placeholder="sᴇᴀʀᴄʜ ᴜsᴇʀɴᴀᴍᴇ" value="{esc(q)}" style="flex:1;min-width:200px">
-        <button class="btn" onclick="location.href='/admin/users?q='+encodeURIComponent(document.getElementById('q').value)">sᴇᴀʀᴄʜ</button>
-      </div>
-    </div>
-    <div class="card">
-      <div style="overflow-x:auto"><table>
-        <tr><th>ɪᴅ</th><th>ᴜsᴇʀ</th><th>ᴇᴍᴀɪʟ</th><th>ᴘʟᴀɴ</th><th>ᴀᴅᴍ</th><th>sᴛᴀᴛ</th><th>ᴄʀᴇᴀᴛᴇᴅ</th><th></th></tr>
-        {rows}
-      </table></div>
-    </div>"""
-    js = """
-    async function susp(id){
-      try{await api('POST','/api/admin/user/'+id+'/suspend');location.reload();}
-      catch(e){toast(e.message,'err');}
-    }
-    async function tgglAdmin(id){
-      try{await api('POST','/api/admin/user/'+id+'/toggle-admin');location.reload();}
-      catch(e){toast(e.message,'err');}
-    }
-    async function delU(id){
-      if(!await confirmBox('ᴅᴇʟᴇᴛᴇ ᴜsᴇʀ & ᴀʟʟ ᴘʀᴏᴊᴇᴄᴛs?'))return;
-      try{await api('DELETE','/api/admin/user/'+id);location.reload();}
-      catch(e){toast(e.message,'err');}
-    }"""
-    return admin_page("👥 𝐔sᴇʀs 𝐌ᴀɴᴀɢᴇᴍᴇɴᴛ", content, "/admin/users", u)
-
-
-@app.route("/admin/projects")
-@login_required
-@admin_required
-def page_admin_projects():
-    u = current_user()
-    db = get_db()
-    projects = db.execute(
-        "SELECT p.*, u.username FROM projects p JOIN users u ON u.id=p.user_id "
-        "ORDER BY p.id DESC LIMIT 500").fetchall()
-    rows = "".join(
-        f'<tr><td>#{r["id"]}</td><td>{esc(r["name"])}<br><span class="muted mono">{esc(r["original_filename"] or "")}</span></td>'
-        f'<td>@{esc(r["username"])}</td><td>{approval_badge(r["approval_status"])}</td>'
-        f'<td><span class="badge {"running" if manager.is_alive(r["id"]) else "stopped"}">{(r["status"] or "stopped")}</span></td>'
-        f'<td class="mono">{(r["submitted_at"] or r["created_at"] or "")[:10]}</td>'
-        f'<td><a href="/project/{r["id"]}" class="btn sm ghost">ᴠɪᴇᴡ</a></td></tr>' for r in projects
-    ) or '<tr><td colspan="7" class="empty">ɴᴏ ᴘʀᴏᴊᴇᴄᴛs</td></tr>'
-    content = f"""
-    <div class="card">
-      <div style="overflow-x:auto"><table>
-        <tr><th>ɪᴅ</th><th>ᴘʀᴏᴊᴇᴄᴛ</th><th>ᴜsᴇʀ</th><th>ᴀᴘᴘʀᴏᴠᴀʟ</th><th>ʀᴜɴᴛɪᴍᴇ</th><th>sᴜʙᴍɪᴛᴛᴇᴅ</th><th></th></tr>
-        {rows}
-      </table></div>
-    </div>"""
-    return admin_page("📦 𝐏ʀᴏᴊᴇᴄᴛ 𝐌ᴀɴᴀɢᴇᴍᴇɴᴛ", content, "/admin/projects", u)
+    return admin_layout("📊 Admin Overview", content, "/admin", u)
 
 
 @app.route("/admin/approvals")
@@ -2421,237 +2230,150 @@ def page_admin_projects():
 @admin_required
 def page_admin_approvals():
     u = current_user()
-    db = get_db()
-    status_filter = request.args.get("status") or "pending"
-    if status_filter not in ("pending", "approved", "rejected", "suspended", "all"):
-        status_filter = "pending"
-    if status_filter == "all":
-        projects = db.execute(
-            "SELECT p.*, u.username FROM projects p JOIN users u ON u.id=p.user_id "
-            "ORDER BY p.id DESC LIMIT 500").fetchall()
-    else:
-        projects = db.execute(
-            "SELECT p.*, u.username FROM projects p JOIN users u ON u.id=p.user_id "
-            "WHERE p.approval_status=? ORDER BY p.id DESC LIMIT 500",
-            (status_filter,)).fetchall()
-    rows = "".join(render_approval_row(r) for r in projects) or \
-           f'<tr><td colspan="8" class="empty">ɴᴏ {status_filter} sᴜʙᴍɪssɪᴏɴs</td></tr>'
-    content = f"""
-    <div class="card">
-      <div class="tab" style="margin:0">
-        <button class="{'on' if status_filter=='pending' else ''}" onclick="location.href='?status=pending'">🟡 𝐏ᴇɴᴅɪɴɢ</button>
-        <button class="{'on' if status_filter=='approved' else ''}" onclick="location.href='?status=approved'">🟢 𝐀ᴘᴘʀᴏᴠᴇᴅ</button>
-        <button class="{'on' if status_filter=='rejected' else ''}" onclick="location.href='?status=rejected'">🔴 𝐑ᴇᴊᴇᴄᴛᴇᴅ</button>
-        <button class="{'on' if status_filter=='suspended' else ''}" onclick="location.href='?status=suspended'">⛔ 𝐒ᴜsᴘᴇɴᴅᴇᴅ</button>
-        <button class="{'on' if status_filter=='all' else ''}" onclick="location.href='?status=all'">📋 𝐀ʟʟ</button>
-      </div>
-    </div>
-    <div class="card">
-      <div style="overflow-x:auto"><table>
-        <tr><th>ɪᴅ</th><th>ᴘʀᴏᴊᴇᴄᴛ</th><th>ᴜsᴇʀ</th><th>ғɪʟᴇ</th><th>sɪᴢᴇ</th><th>sᴜʙᴍɪᴛᴛᴇᴅ</th><th>sᴛᴀᴛᴜs</th><th>ᴀᴄᴛɪᴏɴs</th></tr>
-        {rows}
-      </table></div>
-    </div>"""
-    js = """
-    async function approve(id){
-      if(!await confirmBox('𝐀ᴘᴘʀᴏᴠᴇ ᴘʀᴏᴊᴇᴄᴛ #'+id+'?'))return;
-      try{await api('POST','/api/admin/approvals/'+id+'/approve',{});
-        toast('ᴀᴘᴘʀᴏᴠᴇᴅ');location.reload();}catch(e){toast(e.message,'err');}
-    }
-    async function reject(id){
-      const reason=prompt('𝐑ᴇᴊᴇᴄᴛɪᴏɴ ʀᴇᴀsᴏɴ:');if(!reason)return;
-      try{await api('POST','/api/admin/approvals/'+id+'/reject',{reason:reason});
-        toast('ʀᴇᴊᴇᴄᴛᴇᴅ');location.reload();}catch(e){toast(e.message,'err');}
-    }
-    async function suspendP(id){
-      if(!await confirmBox('𝐒ᴜsᴘᴇɴᴅ ᴘʀᴏᴊᴇᴄᴛ #'+id+'?'))return;
-      try{await api('POST','/api/admin/approvals/'+id+'/suspend',{});
-        toast('sᴜsᴘᴇɴᴅᴇᴅ');location.reload();}catch(e){toast(e.message,'err');}
-    }
-    async function notes(id){
-      const n=prompt('𝐀ᴅᴍɪɴ ʀᴇᴠɪᴇᴡ ɴᴏᴛᴇs:');if(n===null)return;
-      try{await api('POST','/api/admin/approvals/'+id+'/notes',{notes:n});
-        toast('sᴀᴠᴇᴅ');location.reload();}catch(e){toast(e.message,'err');}
-    }
-    async function delP(id){
-      if(!await confirmBox('𝐃ᴇʟᴇᴛᴇ ᴘʀᴏᴊᴇᴄᴛ #'+id+' ᴘᴇʀᴍᴀɴᴇɴᴛʟʏ?'))return;
-      try{await api('DELETE','/api/admin/projects/'+id);location.reload();}
-      catch(e){toast(e.message,'err');}
+    rows = get_db().execute(
+        "SELECT p.*, u.username FROM projects p JOIN users u ON u.id=p.user_id ORDER BY p.id DESC LIMIT 100"
+    ).fetchall()
+    tr = "".join(
+        f'<tr><td>#{r["id"]}</td><td>{esc(r["name"])}<br><span class="muted mono">{esc(r["review_notes"] or "")}</span></td>'
+        f'<td>@{esc(r["username"])}</td><td><span class="badge {r["approval_status"]}">{r["approval_status"].upper()}</span></td>'
+        f'<td><button class="btn sm ok" onclick="appr({r["id"]},\'approve\')">✅</button> '
+        f'<button class="btn sm danger" onclick="appr({r["id"]},\'reject\')">❌</button> '
+        f'<a class="btn sm ghost" href="/project/{r["id"]}">👁 Files</a></td></tr>'
+        for r in rows
+    )
+    content = f'<div class="card"><table><tr><th>ID</th><th>Bot & Security Scan</th><th>User</th><th>Status</th><th>Actions</th></tr>{tr}</table></div>'
+    js = """async function appr(id,act){
+      await api('POST','/api/admin/approvals/'+id+'/'+act,{reason:'Rejected by admin'}); location.reload();
     }"""
-    return admin_page("🛡️ 𝐀ᴅᴍɪɴ 𝐀ᴘᴘʀᴏᴠᴀʟ 𝐏ᴀɴᴇʟ", content, "/admin/approvals", u)
+    return page("Bot Approvals", f'<div class="admin-wrap"><div class="admin-side"><a href="/admin">← Back to Admin</a></div><div class="admin-main"><h1>🛡️ Bot Approvals</h1>{content}</div></div>', user=u, extra_js=js)
 
 
-def render_approval_row(r):
-    size_kb = (r["upload_size"] or 0) / 1024
-    return f"""
-    <tr>
-      <td>#{r['id']}</td>
-      <td>{esc(r['name'])}<br><span class="muted">{esc(r['description'] or '')}</span></td>
-      <td>@{esc(r['username'])}<br><span class="muted">ᴜsᴇʀ ɪᴅ {r['user_id']}</span></td>
-      <td class="mono">{esc(r['original_filename'] or '—')}</td>
-      <td>{size_kb:.1f} ᴋʙ</td>
-      <td class="mono">{(r['submitted_at'] or r['created_at'] or '')[:16]}</td>
-      <td>{approval_badge(r['approval_status'])}</td>
-      <td>
-        <button class="btn sm ok" onclick="approve({r['id']})">✅</button>
-        <button class="btn sm danger" onclick="reject({r['id']})">❌</button>
-        <button class="btn sm ghost" onclick="suspendP({r['id']})">⛔</button>
-        <button class="btn sm ghost" onclick="notes({r['id']})">📝</button>
-        <button class="btn sm danger" onclick="delP({r['id']})">🗑</button>
-        <a class="btn sm ghost" href="/project/{r['id']}">👁</a>
-      </td>
-    </tr>"""
-
-
-@app.route("/api/admin/approvals/<int:pid>/approve", methods=["POST"])
+@app.route("/api/admin/approvals/<int:pid>/<act>", methods=["POST"])
 @login_required
 @admin_required
-def api_admin_approve(pid):
+def api_admin_appr_act(pid, act):
     require_csrf()
     db = get_db()
     p = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-    if not p: return jsonify({"error": "not found"}), 404
-    db.execute("UPDATE projects SET approval_status='approved', reviewed_by=?, reviewed_at=?, rejection_reason=NULL WHERE id=?",
-              (current_user()["id"], now_iso(), pid))
-    log_approval(pid, current_user()["id"], p["approval_status"], "approved", None, cursor=db)
-    log_admin_action(current_user()["id"], "approve_project", pid, cursor=db)
-    db.commit()
-    tg_notify_user(p["user_id"],
-        f"<blockquote>✅ <b>𝐘𝐨𝐮𝐫 𝐏𝐫𝐨𝐣𝐞𝐜𝐭 𝐈𝐬 𝐀𝐩𝐩𝐫𝐨𝐯𝐞𝐝</b>\n"
-        f"📦 {esc(p['name'])} (#{pid})\n"
-        f"🚀 ᴅᴇᴘʟᴏʏᴍᴇɴᴛ ᴀᴠᴀɪʟᴀʙʟᴇ.</blockquote>")
+    if not p: return jsonify({"error": "Not found"}), 404
+    if act == "approve":
+        db.execute("UPDATE projects SET approval_status='approved', reviewed_at=? WHERE id=?", (now_iso(), pid))
+        db.commit()
+        manager.auto_install_background(pid)
+        tg_notify_user(p["user_id"], f"✅ Your bot <b>{p['name']}</b> (#{pid}) is approved & auto-installing packages!")
+    else:
+        manager.stop(pid, force=True)
+        db.execute("UPDATE projects SET approval_status='rejected', status='stopped' WHERE id=?", (pid,))
+        db.commit()
+        tg_notify_user(p["user_id"], f"❌ Your bot <b>{p['name']}</b> (#{pid}) was rejected.")
     return jsonify({"ok": True})
 
 
-@app.route("/api/admin/approvals/<int:pid>/reject", methods=["POST"])
+@app.route("/admin/payments")
 @login_required
 @admin_required
-def api_admin_reject(pid):
-    require_csrf()
-    d = request.get_json() or {}
-    reason = (d.get("reason") or "").strip()[:500]
-    if not reason: return jsonify({"error": "reason required"}), 400
-    db = get_db()
-    p = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-    if not p: return jsonify({"error": "not found"}), 404
-    manager.stop(pid, force=True)
-    db.execute("UPDATE projects SET approval_status='rejected', reviewed_by=?, reviewed_at=?, "
-              "rejection_reason=?, status='stopped', pid=NULL WHERE id=?",
-              (current_user()["id"], now_iso(), reason, pid))
-    log_approval(pid, current_user()["id"], p["approval_status"], "rejected", reason, cursor=db)
-    log_admin_action(current_user()["id"], "reject_project", pid, cursor=db)
-    db.commit()
-    tg_notify_user(p["user_id"],
-        f"<blockquote>❌ <b>𝐏𝐫𝐨𝐣𝐞𝐜𝐭 𝐑𝐞𝐣𝐞𝐜𝐭𝐞𝐝</b>\n"
-        f"📦 {esc(p['name'])} (#{pid})\n"
-        f"📝 ʀᴇᴀsᴏɴ: {esc(reason)}</blockquote>")
-    return jsonify({"ok": True})
+def page_admin_payments():
+    u = current_user()
+    rows = get_db().execute(
+        "SELECT r.*, u.username FROM payment_requests r JOIN users u ON u.id=r.user_id ORDER BY r.id DESC LIMIT 100"
+    ).fetchall()
+    tr = "".join(
+        f'<tr><td>#{r["id"]}</td><td>@{esc(r["username"])}</td><td>{r["plan_code"].upper()} (₹{r["amount_inr"]})</td>'
+        f'<td class="mono">{esc(r["utr_ref"])}</td><td><span class="badge {r["status"]}">{r["status"].upper()}</span></td>'
+        f'<td><button class="btn sm ok" onclick="payAct({r["id"]},\'approve\')">✅ Activate</button> '
+        f'<button class="btn sm danger" onclick="payAct({r["id"]},\'reject\')">❌</button></td></tr>'
+        for r in rows
+    )
+    content = f'<div class="card"><table><tr><th>ID</th><th>User</th><th>Plan</th><th>UTR</th><th>Status</th><th>Action</th></tr>{tr}</table></div>'
+    js = """async function payAct(id,a){await api('POST','/api/admin/payments/'+id+'/'+a);location.reload();}"""
+    return page("Payments", f'<div class="admin-wrap"><div class="admin-side"><a href="/admin">← Back to Admin</a></div><div class="admin-main"><h1>💳 Payment Requests</h1>{content}</div></div>', user=u, extra_js=js)
 
 
-@app.route("/api/admin/approvals/<int:pid>/suspend", methods=["POST"])
+@app.route("/api/admin/payments/<int:rid>/<act>", methods=["POST"])
 @login_required
 @admin_required
-def api_admin_suspend_project(pid):
+def api_admin_pay_act(rid, act):
     require_csrf()
     db = get_db()
-    p = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-    if not p: return jsonify({"error": "not found"}), 404
-    manager.stop(pid, force=True)
-    db.execute("UPDATE projects SET approval_status='suspended', reviewed_by=?, reviewed_at=?, "
-              "status='stopped', pid=NULL WHERE id=?",
-              (current_user()["id"], now_iso(), pid))
-    log_approval(pid, current_user()["id"], p["approval_status"], "suspended", None, cursor=db)
-    log_admin_action(current_user()["id"], "suspend_project", pid, cursor=db)
-    db.commit()
-    tg_notify_user(p["user_id"],
-        f"<blockquote>⛔ <b>𝐏𝐫𝐨𝐣𝐞𝐜𝐭 𝐒𝐮𝐬𝐩𝐞𝐧𝐝𝐞𝐝</b>\n"
-        f"📦 {esc(p['name'])} (#{pid})\n"
-        f"ᴄᴏɴᴛᴀᴄᴛ ᴀᴅᴍɪɴ ғᴏʀ ᴅᴇᴛᴀɪʟs.</blockquote>")
+    pay = db.execute("SELECT * FROM payment_requests WHERE id=?", (rid,)).fetchone()
+    if not pay: return jsonify({"error": "Not found"}), 404
+    if act == "approve" and pay["status"] == "pending":
+        exp, pname = activate_user_plan(pay["user_id"], pay["plan_code"], cursor=db)
+        db.execute("UPDATE payment_requests SET status='approved' WHERE id=?", (rid,))
+        db.commit()
+        tg_notify_user(pay["user_id"], f"🎉 <b>{pname}</b> activated! Valid till <code>{exp[:10]}</code>.")
+    elif act == "reject":
+        db.execute("UPDATE payment_requests SET status='rejected' WHERE id=?", (rid,))
+        db.commit()
     return jsonify({"ok": True})
 
 
-@app.route("/api/admin/approvals/<int:pid>/notes", methods=["POST"])
+@app.route("/admin/users")
 @login_required
 @admin_required
-def api_admin_notes(pid):
-    require_csrf()
-    d = request.get_json() or {}
-    notes = (d.get("notes") or "").strip()[:1000]
-    db = get_db()
-    db.execute("UPDATE projects SET review_notes=? WHERE id=?", (notes, pid))
-    log_admin_action(current_user()["id"], "update_notes", pid, cursor=db)
-    db.commit()
-    return jsonify({"ok": True})
+def page_admin_users():
+    u = current_user()
+    users = get_db().execute("SELECT * FROM users ORDER BY id DESC LIMIT 200").fetchall()
+    tr = "".join(
+        f'<tr><td>{r["id"]}</td><td>@{esc(r["username"])}</td><td>{r["plan"].upper()}</td>'
+        f'<td class="mono">{(r["plan_expires_at"] or "—")[:10]}</td>'
+        f'<td><button class="btn sm ok" onclick="setPlan({r["id"]},\'1m\')">+1M (₹50)</button> '
+        f'<button class="btn sm gold" onclick="setPlan({r["id"]},\'2m\')">+2M (₹99)</button> '
+        f'<button class="btn sm" onclick="setPlan({r["id"]},\'3m\')">+3M (₹139)</button></td></tr>'
+        for r in users
+    )
+    content = f'<div class="card"><table><tr><th>ID</th><th>User</th><th>Plan</th><th>Expires</th><th>Quick Activate</th></tr>{tr}</table></div>'
+    js = """async function setPlan(uid,code){await api('POST','/api/admin/user/'+uid+'/plan',{plan_code:code});toast('Plan activated!');setTimeout(()=>location.reload(),600);}"""
+    return page("Users & Plans", f'<div class="admin-wrap"><div class="admin-side"><a href="/admin">← Back to Admin</a></div><div class="admin-main"><h1>👥 Users & Plans</h1>{content}</div></div>', user=u, extra_js=js)
 
 
-@app.route("/api/admin/projects/<int:pid>", methods=["DELETE"])
+@app.route("/api/admin/user/<int:uid>/plan", methods=["POST"])
 @login_required
 @admin_required
-def api_admin_delete_project(pid):
+def api_admin_user_plan(uid):
     require_csrf()
-    db = get_db()
-    p = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-    if not p: return jsonify({"error": "not found"}), 404
-    manager.stop(pid, force=True)
-    shutil.rmtree(p["directory"], ignore_errors=True)
-    shutil.rmtree(VENVS_DIR / f"proj_{pid}", ignore_errors=True)
-    shutil.rmtree(LOGS_DIR / f"proj_{pid}", ignore_errors=True)
-    db.execute("DELETE FROM projects WHERE id=?", (pid,))
-    log_admin_action(current_user()["id"], "delete_project", pid, cursor=db)
-    db.commit()
+    code = (request.get_json() or {}).get("plan_code", "1m")
+    exp, pname = activate_user_plan(uid, code)
+    tg_notify_user(uid, f"🎉 Admin activated <b>{pname}</b>! Valid till <code>{exp[:10]}</code>.")
     return jsonify({"ok": True})
 
 
-@app.route("/api/admin/user/<int:uid>/suspend", methods=["POST"])
+@app.route("/admin/backups")
 @login_required
 @admin_required
-def api_admin_suspend_user(uid):
-    require_csrf()
-    db = get_db()
-    row = db.execute("SELECT suspended FROM users WHERE id=?", (uid,)).fetchone()
-    if not row: return jsonify({"error": "not found"}), 404
-    new = 0 if row["suspended"] else 1
-    db.execute("UPDATE users SET suspended=? WHERE id=?", (new, uid))
-    if new:
-        for p in db.execute("SELECT id FROM projects WHERE user_id=?", (uid,)).fetchall():
-            manager.stop(p["id"], force=True)
-    log_admin_action(current_user()["id"], "suspend_user" if new else "unsuspend_user", uid, cursor=db)
-    db.commit()
-    return jsonify({"ok": True})
+def page_admin_backups():
+    u = current_user()
+    files = sorted(BACKUPS_DIR.glob("full_backup_*.zip"), key=lambda x: x.stat().st_mtime, reverse=True)
+    tr = "".join(
+        f'<tr><td class="mono">{f.name}</td><td>{f.stat().st_size/1024:.1f} KB</td>'
+        f'<td><a class="btn sm ghost" href="/api/admin/backup/download/{f.name}">⬇ Download</a></td></tr>'
+        for f in files
+    ) or '<tr><td colspan="3" class="muted">No backups yet</td></tr>'
+    content = f"""<div class="card">
+      <button class="btn ok" onclick="makeBk()" style="margin-bottom:14px">📦 Create & Send Full Backup to Telegram Now</button>
+      <table><tr><th>Backup ZIP (DB + All Customer Bots)</th><th>Size</th><th>Download</th></tr>{tr}</table>
+    </div>"""
+    js = """async function makeBk(){await api('POST','/api/admin/backup/now');toast('Backup created & sent to Telegram!');setTimeout(()=>location.reload(),1000);}"""
+    return page("Backups", f'<div class="admin-wrap"><div class="admin-side"><a href="/admin">← Back to Admin</a></div><div class="admin-main"><h1>📦 Full System Backups</h1>{content}</div></div>', user=u, extra_js=js)
 
 
-@app.route("/api/admin/user/<int:uid>/toggle-admin", methods=["POST"])
+@app.route("/api/admin/backup/now", methods=["POST"])
 @login_required
 @admin_required
-def api_admin_toggle_admin(uid):
+def api_admin_backup_now():
     require_csrf()
-    if uid == session["user_id"]:
-        return jsonify({"error": "cannot change own admin status"}), 400
-    db = get_db()
-    row = db.execute("SELECT is_admin FROM users WHERE id=?", (uid,)).fetchone()
-    if not row: return jsonify({"error": "not found"}), 404
-    new = 0 if row["is_admin"] else 1
-    db.execute("UPDATE users SET is_admin=? WHERE id=?", (new, uid))
-    log_admin_action(current_user()["id"], "toggle_admin", uid, cursor=db)
-    db.commit()
+    zpath = create_full_backup_zip()
+    tg_notify_document(zpath, f"📦 Manual Full Backup ({now_iso()})")
     return jsonify({"ok": True})
 
 
-@app.route("/api/admin/user/<int:uid>", methods=["DELETE"])
+@app.route("/api/admin/backup/download/<fname>")
 @login_required
 @admin_required
-def api_admin_del_user(uid):
-    require_csrf()
-    if uid == session["user_id"]: return jsonify({"error": "cannot delete self"}), 400
-    db = get_db()
-    for p in db.execute("SELECT id,directory FROM projects WHERE user_id=?", (uid,)).fetchall():
-        manager.stop(p["id"], force=True)
-        shutil.rmtree(p["directory"], ignore_errors=True)
-        shutil.rmtree(VENVS_DIR / f"proj_{p['id']}", ignore_errors=True)
-    db.execute("DELETE FROM users WHERE id=?", (uid,))
-    log_admin_action(current_user()["id"], "delete_user", uid, cursor=db)
-    db.commit()
-    return jsonify({"ok": True})
+def api_admin_backup_dl(fname):
+    f = safe_join(BACKUPS_DIR, fname)
+    if not f.is_file(): abort(404)
+    return send_file(f, as_attachment=True)
 
 
 @app.route("/admin/settings")
@@ -2659,143 +2381,18 @@ def api_admin_del_user(uid):
 @admin_required
 def page_admin_settings():
     u = current_user()
-    cfg = upload_config()
-    content = f"""
-    <div class="card">
-      <h2>⚙️ 𝐔ᴘʟᴏᴀᴅ 𝐒ʏsᴛᴇᴍ</h2>
-      <div class="grid g2" style="margin-top:14px">
-        {toggle_html("sw_upload", "Upload System", "Master switch", cfg["upload_enabled"])}
-        {toggle_html("sw_new", "New User Upload", "First upload allowed", cfg["new_user_upload"])}
-        {toggle_html("sw_existing", "Existing User Upload", "Additional uploads", cfg["existing_user_upload"])}
-      </div>
-    </div>
-    <div class="card">
-      <h2>🛡️ 𝐀ᴘᴘʀᴏᴠᴀʟ 𝐒ʏsᴛᴇᴍ</h2>
-      <div class="grid g2" style="margin-top:14px">
-        {toggle_html("sw_appr_req", "Approval Required", "Any approval workflow", cfg["approval_required"])}
-        {toggle_html("sw_auto", "Auto Approval", "Auto-approve eligible uploads", cfg["auto_approval"])}
-        {toggle_html("sw_manual", "Manual Approval", "Require admin action", cfg["manual_approval"])}
-      </div>
-      <div class="muted" style="margin-top:12px">
-        <b>Effective mode:</b> <code>{cfg['effective_mode']}</code>
-      </div>
-    </div>
-    <div class="card">
-      <h2>📄 𝐅ɪʟᴇ 𝐂ᴏɴᴛʀᴏʟs</h2>
-      <div class="grid g2" style="margin-top:14px">
-        {toggle_html("sw_py", "Python File Upload", "Allow .py files", cfg["python_enabled"])}
-        {toggle_html("sw_zip", "ZIP File Upload", "Allow .zip files", cfg["zip_enabled"])}
-      </div>
-      <div class="grid g2" style="margin-top:14px">
-        <div><label class="muted">Maximum Upload Size (MB)</label>
-          <input id="in_maxmb" type="number" value="{cfg['max_upload_mb']}"></div>
-        <div><label class="muted">Maximum Projects Per User</label>
-          <input id="in_maxproj" type="number" value="{cfg['max_projects']}"></div>
-        <div><label class="muted">Pending Submission Limit</label>
-          <input id="in_pend" type="number" value="{cfg['pending_limit']}"></div>
-      </div>
-    </div>
-    <div style="display:flex;gap:10px">
-      <button class="btn" onclick="saveAll()">💾 𝐒ᴀᴠᴇ 𝐀ʟʟ 𝐒ᴇᴛᴛɪɴɢs</button>
-    </div>"""
-    js = f"""
-    const S = {{
-      sw_upload: {str(cfg['upload_enabled']).lower()},
-      sw_new: {str(cfg['new_user_upload']).lower()},
-      sw_existing: {str(cfg['existing_user_upload']).lower()},
-      sw_appr_req: {str(cfg['approval_required']).lower()},
-      sw_auto: {str(cfg['auto_approval']).lower()},
-      sw_manual: {str(cfg['manual_approval']).lower()},
-      sw_py: {str(cfg['python_enabled']).lower()},
-      sw_zip: {str(cfg['zip_enabled']).lower()},
-    }};
-    for(const id in S){{
-      const el=document.getElementById(id);
-      if(S[id]) el.classList.add('on');
-      el.onclick=()=>el.classList.toggle('on');
-    }}
-    async function saveAll(){{
-      const get=id=>document.getElementById(id).classList.contains('on')?'1':'0';
-      const body={{
-        upload_system_enabled: get('sw_upload'),
-        new_user_upload_enabled: get('sw_new'),
-        existing_user_upload_enabled: get('sw_existing'),
-        approval_required: get('sw_appr_req'),
-        auto_approval_enabled: get('sw_auto'),
-        manual_approval_enabled: get('sw_manual'),
-        python_upload_enabled: get('sw_py'),
-        zip_upload_enabled: get('sw_zip'),
-        max_upload_mb: document.getElementById('in_maxmb').value,
-        max_projects_per_user: document.getElementById('in_maxproj').value,
-        pending_submission_limit: document.getElementById('in_pend').value,
-      }};
-      try{{await api('POST','/api/admin/upload-settings',body);toast('sᴀᴠᴇᴅ');location.reload();}}
-      catch(e){{toast(e.message,'err');}}
-    }}"""
-    return admin_page("⚙️ 𝐔ᴘʟᴏᴀᴅ 𝐒ᴇᴛᴛɪɴɢs", content, "/admin/settings", u)
-
-
-def toggle_html(el_id, label, sub, on):
-    on_cls = "on" if on else ""
-    return f"""
-    <div class="toggle">
-      <div class="lbl">{esc(label)}<small>{esc(sub)}</small></div>
-      <div class="sw {on_cls}" id="{el_id}"></div>
-    </div>"""
-
-
-@app.route("/api/admin/upload-settings", methods=["POST"])
-@login_required
-@admin_required
-def api_admin_upload_settings():
-    require_csrf()
-    d = request.get_json() or {}
-    allowed_keys = {
-        "upload_system_enabled", "new_user_upload_enabled", "existing_user_upload_enabled",
-        "approval_required", "auto_approval_enabled", "manual_approval_enabled",
-        "python_upload_enabled", "zip_upload_enabled",
-        "max_upload_mb", "max_projects_per_user", "pending_submission_limit",
-    }
-    db = get_db()
-    for k in allowed_keys:
-        if k in d:
-            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, str(d[k])))
-    log_admin_action(current_user()["id"], "update_upload_settings",
-                     ",".join(f"{k}={d.get(k)}" for k in sorted(d)), cursor=db)
-    db.commit()
-    return jsonify({"ok": True})
-
-
-@app.route("/admin/system")
-@login_required
-@admin_required
-def page_admin_system():
-    u = current_user()
     s = {r["key"]: r["value"] for r in get_db().execute("SELECT key,value FROM settings")}
-    content = f"""
-    <div class="card">
-      <h2>🔧 𝐒ʏsᴛᴇᴍ 𝐒ᴇᴛᴛɪɴɢs</h2>
-      <div style="margin-top:12px"><label class="muted">sɪᴛᴇ ɴᴀᴍᴇ</label>
-        <input id="sn" value="{esc(s.get('site_name',''))}"></div>
-      <div style="margin-top:12px"><label class="muted">ᴛᴀɢʟɪɴᴇ</label>
-        <input id="st" value="{esc(s.get('tagline',''))}"></div>
-      <div style="margin-top:12px"><label class="muted">ᴀɴɴᴏᴜɴᴄᴇᴍᴇɴᴛ</label>
-        <input id="sa" value="{esc(s.get('announcement',''))}"></div>
-      <label style="display:flex;gap:8px;margin-top:12px;align-items:center">
-        <input type="checkbox" id="sm" {'checked' if s.get('maintenance')=='1' else ''} style="width:auto">
-        ᴍᴀɪɴᴛᴇɴᴀɴᴄᴇ ᴍᴏᴅᴇ</label>
-      <button class="btn" style="margin-top:16px" onclick="saveSettings()">💾 sᴀᴠᴇ</button>
+    content = f"""<div class="card">
+      <div><label class="muted">UPI ID for Payments</label><input id="upi" value="{esc(s.get('upi_id',''))}"></div>
+      <div style="margin-top:12px"><label class="muted">Auto-Approval (1 = Auto, 0 = Manual)</label><input id="aa" value="{esc(s.get('auto_approval_enabled','0'))}"></div>
+      <div style="margin-top:12px"><label class="muted">Upload System Enabled (1 = ON, 0 = OFF)</label><input id="up" value="{esc(s.get('upload_system_enabled','1'))}"></div>
+      <button class="btn" style="margin-top:16px" onclick="saveS()">💾 Save Settings</button>
     </div>"""
-    js = """
-    async function saveSettings(){
-      const d={site_name:document.getElementById('sn').value,
-               tagline:document.getElementById('st').value,
-               announcement:document.getElementById('sa').value,
-               maintenance:document.getElementById('sm').checked?'1':'0'};
-      try{await api('POST','/api/admin/settings',d);toast('sᴀᴠᴇᴅ');location.reload();}
-      catch(e){toast(e.message,'err');}
+    js = """async function saveS(){
+      await api('POST','/api/admin/settings',{upi_id:document.getElementById('upi').value,auto_approval_enabled:document.getElementById('aa').value,upload_system_enabled:document.getElementById('up').value});
+      toast('Saved!');
     }"""
-    return admin_page("🔧 𝐒ʏsᴛᴇᴍ 𝐒ᴇᴛᴛɪɴɢs", content, "/admin/system", u)
+    return page("Settings", f'<div class="admin-wrap"><div class="admin-side"><a href="/admin">← Back to Admin</a></div><div class="admin-main"><h1>⚙️ System Settings</h1>{content}</div></div>', user=u, extra_js=js)
 
 
 @app.route("/api/admin/settings", methods=["POST"])
@@ -2805,148 +2402,57 @@ def api_admin_settings():
     require_csrf()
     d = request.get_json() or {}
     db = get_db()
-    for k in ("site_name","tagline","announcement","maintenance"):
-        if k in d:
-            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, str(d[k])))
+    for k, v in d.items():
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, str(v)))
     db.commit()
     return jsonify({"ok": True})
 
 
-@app.route("/admin/activity")
-@login_required
-@admin_required
-def page_admin_activity():
-    u = current_user()
-    db = get_db()
-    rows = db.execute(
-        "SELECT a.*, u.username FROM admin_logs a LEFT JOIN users u ON u.id=a.admin_id "
-        "ORDER BY a.id DESC LIMIT 500").fetchall()
-    html = "".join(
-        f'<tr><td>{r["id"]}</td><td>@{esc(r["username"] or "system")}</td>'
-        f'<td>{esc(r["action"])}</td><td class="mono">{esc(r["target"] or "")}</td>'
-        f'<td class="mono">{esc(r["created_at"][:16])}</td></tr>' for r in rows
-    ) or '<tr><td colspan="5" class="empty">ɴᴏ ᴀᴄᴛɪᴠɪᴛʏ</td></tr>'
-    content = f"""
-    <div class="card"><div style="overflow-x:auto"><table>
-      <tr><th>ɪᴅ</th><th>ᴀᴅᴍɪɴ</th><th>ᴀᴄᴛɪᴏɴ</th><th>ᴛᴀʀɢᴇᴛ</th><th>ᴛɪᴍᴇ</th></tr>
-      {html}
-    </table></div></div>"""
-    return admin_page("📜 𝐀ᴄᴛɪᴠɪᴛʏ 𝐋ᴏɢs", content, "/admin/activity", u)
-
-
-@app.route("/admin/security")
-@login_required
-@admin_required
-def page_admin_security():
-    u = current_user()
-    db = get_db()
-    rows = db.execute(
-        "SELECT * FROM approval_history ORDER BY id DESC LIMIT 500").fetchall()
-    html = "".join(
-        f'<tr><td>{r["id"]}</td><td>#{r["project_id"]}</td>'
-        f'<td>{esc(r["old_status"] or "—")} → <b>{esc(r["new_status"])}</b></td>'
-        f'<td>{esc(r["notes"] or "")}</td>'
-        f'<td class="mono">{esc(r["created_at"][:16])}</td></tr>' for r in rows
-    ) or '<tr><td colspan="5" class="empty">ɴᴏ sᴇᴄᴜʀɪᴛʏ ᴇᴠᴇɴᴛs</td></tr>'
-    content = f"""
-    <div class="card">
-      <h2>🔐 𝐀ᴘᴘʀᴏᴠᴀʟ 𝐇ɪsᴛᴏʀʏ</h2>
-      <div style="overflow-x:auto"><table>
-        <tr><th>ɪᴅ</th><th>ᴘʀᴏᴊᴇᴄᴛ</th><th>ᴛʀᴀɴsɪᴛɪᴏɴ</th><th>ɴᴏᴛᴇs</th><th>ᴛɪᴍᴇ</th></tr>
-        {html}
-      </table></div>
-    </div>"""
-    return admin_page("🔐 𝐒ᴇᴄᴜʀɪᴛʏ 𝐋ᴏɢs", content, "/admin/security", u)
-
-
-@app.route("/admin/telegram")
-@login_required
-@admin_required
-def page_admin_telegram():
-    u = current_user()
-    status = "✅ ᴄᴏɴғɪɢᴜʀᴇᴅ" if (TG_AVAILABLE and BOT_TOKEN and OWNER_ID) else "⛔ ɴᴏᴛ ᴄᴏɴғɪɢᴜʀᴇᴅ"
-    content = f"""
-    <div class="card">
-      <h2>📨 𝐓ᴇʟᴇɢʀᴀᴍ 𝐍ᴏᴛɪғɪᴄᴀᴛɪᴏɴs</h2>
-      <p style="margin-top:12px">sᴛᴀᴛᴜs: <b>{status}</b></p>
-      <div class="muted" style="margin-top:10px">
-        sᴇᴛ <code>BOT_TOKEN</code> + <code>OWNER_ID</code> ᴇɴᴠ ᴀɴᴅ ʀᴇsᴛᴀʀᴛ.<br>
-        ᴜsᴇʀs ʟɪɴᴋ ᴠɪᴀ <code>/link &lt;username&gt;</code> ɪɴ ᴛʜᴇ ʙᴏᴛ.
-      </div>
-      <button class="btn" style="margin-top:16px" onclick="testTG()">📤 𝐒ᴇɴᴅ 𝐓ᴇsᴛ 𝐍ᴏᴛɪғɪᴄᴀᴛɪᴏɴ</button>
-    </div>"""
-    js = """
-    async function testTG(){
-      try{await api('POST','/api/admin/telegram/test',{});toast('sᴇɴᴛ (ɪғ ᴄᴏɴғɪɢᴜʀᴇᴅ)');}
-      catch(e){toast(e.message,'err');}
-    }"""
-    return admin_page("📨 𝐓ᴇʟᴇɢʀᴀᴍ 𝐍ᴏᴛɪғɪᴄᴀᴛɪᴏɴs", content, "/admin/telegram", u)
-
-
-@app.route("/api/admin/telegram/test", methods=["POST"])
-@login_required
-@admin_required
-def api_admin_telegram_test():
-    require_csrf()
-    tg_notify(f"<blockquote>✅ <b>ᴛᴇsᴛ ɴᴏᴛɪғɪᴄᴀᴛɪᴏɴ</b>\n"
-              f"ᴀᴅᴍɪɴ: @{esc(current_user()['username'])}\n"
-              f"ᴛɪᴍᴇ: {now_iso()}</blockquote>")
-    return jsonify({"ok": True})
-
-
 # ─────────────────────────────────────────────────────────────────────────────
-# HEALTH / BACKUP / BOOT
+# BACKGROUND WORKERS: DAILY FULL BACKUP + PLAN EXPIRY ENFORCER
 # ─────────────────────────────────────────────────────────────────────────────
-@app.route("/health")
-def health():
-    return jsonify({"ok": True, "time": now_iso(), "version": "3.0",
-                    "python": sys.version.split()[0]})
-
-
-def backup_loop():
+def background_maintenance_loop():
+    last_backup_day = ""
     while True:
         try:
-            if DB_PATH.exists():
-                ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-                shutil.copy2(DB_PATH, BACKUPS_DIR / f"pch_{ts}.db")
-                backups = sorted(BACKUPS_DIR.glob("pch_*.db"), key=lambda x: x.stat().st_mtime)
-                while len(backups) > 7:
-                    backups.pop(0).unlink()
+            # 1. Enforce expired plans every 60 seconds
+            with db_ctx() as c:
+                users = c.execute("SELECT * FROM users WHERE is_admin=0 AND plan_expires_at IS NOT NULL").fetchall()
+                for u in users:
+                    if not is_user_plan_active(u):
+                        running = c.execute("SELECT id, name FROM projects WHERE user_id=? AND status='running'", (u["id"],)).fetchall()
+                        for p in running:
+                            manager.stop(p["id"], force=True)
+                            c.execute("UPDATE projects SET status='stopped', pid=NULL, last_error='Plan expired' WHERE id=?", (p["id"],))
+                        if running:
+                            tg_notify_user(u["id"], "⚠️ Your hosting plan expired and your bots have been stopped. Renew on the website to restart them.")
+
+            # 2. Daily Full ZIP Backup (DB + All Customer Projects) sent to Owner Telegram
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            if today != last_backup_day:
+                zpath = create_full_backup_zip()
+                tg_notify_document(zpath, f"📦 Daily Auto Full Backup ({today})")
+                last_backup_day = today
         except Exception as e:
-            print(f"[backup] {e}")
-        time.sleep(24 * 3600)
-
-
-def reset_stale():
-    with db_ctx() as c:
-        c.execute("UPDATE projects SET status='stopped', pid=NULL WHERE status IN ('running','starting')")
+            print(f"[bg_loop] {e}")
+        time.sleep(60)
 
 
 def bootstrap():
     migrate_db()
     ensure_owner_is_admin()
-    reset_stale()
-    threading.Thread(target=backup_loop, daemon=True).start()
+    with db_ctx() as c:
+        c.execute("UPDATE projects SET status='stopped', pid=NULL WHERE status IN ('running','starting')")
+    threading.Thread(target=background_maintenance_loop, daemon=True).start()
     start_telegram_bot()
     print("=" * 60)
-    print("  ⚡ ᴘʏᴛʜᴏɴ ᴄʟᴏᴜᴅ ʜᴏsᴛ ᴠ3")
-    print(f"  Owner: @{OWNER_USER}")
-    print(f"  Data: {DATA_DIR}")
-    print(f"  Access: http://127.0.0.1:{PORT}")
-    if IS_TERMUX:
-        print("  ⚠ TERMUX MODE: no Docker, no real isolation.")
-        print("    Personal use only. Do NOT host strangers' code.")
+    print("  ⚡ PK PYTHON CLOUD HOST V4 — COMMERCIAL EDITION")
+    print(f"  Owner: @{OWNER_USER} | URL: http://127.0.0.1:{PORT}")
     print("=" * 60)
-
-
-def _shutdown(signum, frame):
-    print("\n[shutdown] stopping all projects...")
-    manager.shutdown_all()
-    sys.exit(0)
 
 
 if __name__ == "__main__":
     bootstrap()
-    signal.signal(signal.SIGINT, _shutdown)
-    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, lambda *_: (manager.shutdown_all(), sys.exit(0)))
+    signal.signal(signal.SIGTERM, lambda *_: (manager.shutdown_all(), sys.exit(0)))
     app.run(host=HOST, port=PORT, debug=False, threaded=True)
