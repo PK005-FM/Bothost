@@ -1,25 +1,19 @@
 #!/usr/bin/env python3
 """
-⚡ PK PYTHON CLOUD HOST V5 — Complete Commercial Flask + Telegram Bot Hosting Platform.
+⚡ PK PYTHON HOSTING 24/7 — V7 FULL COMMERCIAL EDITION (Web + Telegram + OCR + RAM Guard + Dynamic Plans + Tamil/EN) (Express QR Checkout + Customer Explorer + Full Admin)
 Owner: @PKFM005
 
-All-in-One V5 Edition:
-  • Full Web Dashboard + In-Browser Code Editor + Live SSE Console + Web Admin Panel
-  • Clean Telegram Reply Keyboard UX (UPLOAD, MY FILES, SUBSCRIPTION, HISTORY, ACTIVE PLANS, UPDATES, FREE TRIAL, OWNER)
-  • 3 Hours Free Trial for new/unsubscribed users
-  • Subscription Plans: 1 Month (₹50), 2 Months (₹99), 3 Months (₹139)
-  • Last-5-Days Renewal Lock + IST 6 AM / 12 PM / 6 PM Daily Renewal Reminders
-  • Direct UPI Payment Request -> Instant Owner Approval Alert with Inline Buttons + Double-Approval Lock
-  • Auto Package Installer on Upload/Approval (OCR/Tesseract, CV2, Pyrogram, Telebot, Requests, etc.)
-  • Customer File Inspector (Admin can inspect any customer's code/files & download ZIP)
-  • System Life Monitor (/admin -> System Life) showing live Server CPU, RAM, Disk, Uptime & EVERY running bot's PID, RAM, CPU, Owner, Uptime + Stop/Restart/Logs controls
-  • Admin Gift Plan & Revoke Gift option
-  • Complete ZIP Backup (DB + All Customer Projects) + Daily Telegram Auto-Send & 1-Click Restore
-  • Strict Super Admin Protection (OWNER_ID cannot be demoted/removed)
+V6 Upgrades:
+  • Express UPI Checkout with Dynamic QR Code Image (`qrcode` + `Pillow`), Copy UPI ID, Back & Cancel buttons.
+  • 2-Step Verification: Screenshot Photo Upload (with duplicate file_unique_id guard) -> 12-Digit UTR -> Live Status Check -> Official Payment Receipt.
+  • Customer & File Button Explorer (`/admin` -> `Customers & Files`): Browse every customer as inline buttons -> see their plan, expiry, & every bot file as clickable buttons -> Inspect Code, View Logs, Stop, Restart, Delete, or Download ZIP!
+  • Last-5-Days Renewal Lock + IST 6 AM / 12 PM / 6 PM Daily Reminders + 3 Hours Free Trial.
+  • System Life Monitor (`/admin` -> `System Life`): Live Server CPU/RAM/Disk/Uptime + all running bots with PID/RAM/CPU/Uptime & instant Stop/Restart/Logs.
+  • Auto-Package Installer on Upload/Approval (OCR, CV2, Pyrogram, Telebot, Requests, etc.) + Full ZIP Backup & 1-Click Restore.
 
 Run:
     pip install -r requirements.txt
-    BOT_TOKEN=xxx OWNER_ID=123456 OWNER_USERNAME=PKFM005 UPI_ID=pkfm005@upi python flashweb_v5.py
+    BOT_TOKEN=xxx OWNER_ID=123456 OWNER_USERNAME=PKFM005 UPI_ID=p.k.27@superyes python flashweb_v6.py
 """
 
 import os, sys, re, ast, io, json, time, uuid, signal, shutil, sqlite3, subprocess
@@ -30,9 +24,15 @@ from zoneinfo import ZoneInfo
 from functools import wraps
 from contextlib import contextmanager
 
-from flask import (Flask, request, session, g, redirect, url_for, jsonify,
+from flask import (Flask, request, session, g, redirect, jsonify,
                    send_file, abort, Response, stream_with_context)
 from werkzeug.security import generate_password_hash, check_password_hash
+
+try:
+    import qrcode
+    QR_AVAILABLE = True
+except ImportError:
+    QR_AVAILABLE = False
 
 try:
     from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -49,6 +49,13 @@ try:
 except ImportError:
     PSUTIL = False
 
+try:
+    import pytesseract
+    from PIL import Image
+    OCR_AVAILABLE = True
+except ImportError:
+    OCR_AVAILABLE = False
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CONFIG
@@ -59,11 +66,10 @@ PROJECTS_DIR = DATA_DIR / "projects"
 VENVS_DIR    = DATA_DIR / "venvs"
 LOGS_DIR     = DATA_DIR / "logs"
 BACKUPS_DIR  = DATA_DIR / "backups"
-UPLOADS_DIR  = DATA_DIR / "uploads"
 DB_PATH      = DATA_DIR / "pch.db"
 SECRET_FILE  = DATA_DIR / "secret.key"
 
-for d in (DATA_DIR, PROJECTS_DIR, VENVS_DIR, LOGS_DIR, BACKUPS_DIR, UPLOADS_DIR):
+for d in (DATA_DIR, PROJECTS_DIR, VENVS_DIR, LOGS_DIR, BACKUPS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 HOST           = os.environ.get("PCH_HOST", "0.0.0.0")
@@ -72,7 +78,7 @@ PUBLIC_URL     = os.environ.get("PUBLIC_URL", f"http://127.0.0.1:{PORT}").rstrip
 OWNER_USER     = os.environ.get("OWNER_USERNAME", "PKFM005")
 BOT_TOKEN      = os.environ.get("BOT_TOKEN", "")
 OWNER_ID       = str(os.environ.get("OWNER_ID", "")).strip()
-UPI_ID         = os.environ.get("UPI_ID", "pkfm005@upi")
+UPI_ID         = os.environ.get("UPI_ID", "p.k.27@superyes")
 UPDATES_URL    = os.environ.get("UPDATES_URL", "https://t.me/PKFM005")
 MAX_PY_MB      = 10
 MAX_ZIP_MB     = 25
@@ -83,7 +89,6 @@ PIP_TIMEOUT    = 300
 VENV_TIMEOUT   = 120
 BOOT_TIME      = time.time()
 IST            = ZoneInfo("Asia/Kolkata")
-IS_TERMUX      = "com.termux" in os.environ.get("PREFIX", "") or "ANDROID_ROOT" in os.environ
 
 if SECRET_FILE.exists():
     SECRET_KEY = SECRET_FILE.read_text().strip()
@@ -144,9 +149,18 @@ def now_iso():
 def now_dt():
     return datetime.now(timezone.utc)
 
+def fmt_ist(dt_obj=None):
+    if dt_obj is None:
+        dt_obj = datetime.now(IST)
+    elif dt_obj.tzinfo is None:
+        dt_obj = dt_obj.replace(tzinfo=timezone.utc).astimezone(IST)
+    else:
+        dt_obj = dt_obj.astimezone(IST)
+    return dt_obj.strftime("%d %b %Y, %I:%M %p")
+
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DATABASE — Schema + Safe Migrations
+# DATABASE
 # ─────────────────────────────────────────────────────────────────────────────
 SCHEMA_BASE = """
 CREATE TABLE IF NOT EXISTS users(
@@ -161,6 +175,7 @@ CREATE TABLE IF NOT EXISTS users(
   plan_expires_at TEXT,
   trial_used INTEGER DEFAULT 0,
   is_gifted INTEGER DEFAULT 0,
+  lang TEXT DEFAULT 'en',
   max_projects INTEGER DEFAULT 0,
   created_at TEXT NOT NULL,
   last_login TEXT
@@ -177,12 +192,15 @@ CREATE TABLE IF NOT EXISTS plans(
 );
 CREATE TABLE IF NOT EXISTS payment_requests(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_code TEXT UNIQUE,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   plan_code TEXT NOT NULL,
   amount_inr INTEGER NOT NULL,
   utr_ref TEXT NOT NULL,
+  photo_file_id TEXT,
+  photo_unique_id TEXT,
   status TEXT DEFAULT 'pending',
-  reviewed_by INTEGER,
+  reviewed_by TEXT,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS projects(
@@ -224,15 +242,6 @@ CREATE TABLE IF NOT EXISTS env_vars(
   value TEXT NOT NULL,
   UNIQUE(project_id, key)
 );
-CREATE TABLE IF NOT EXISTS deployment_logs(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  user_id INTEGER NOT NULL,
-  action TEXT NOT NULL,
-  detail TEXT,
-  success INTEGER DEFAULT 1,
-  created_at TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS admin_logs(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   admin_id TEXT NOT NULL,
@@ -240,55 +249,13 @@ CREATE TABLE IF NOT EXISTS admin_logs(
   target TEXT,
   created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS support_tickets(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  subject TEXT NOT NULL,
-  status TEXT DEFAULT 'open',
-  created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS ticket_messages(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ticket_id INTEGER NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
-  sender_id INTEGER NOT NULL,
-  is_admin INTEGER DEFAULT 0,
-  message TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS settings(
   key TEXT PRIMARY KEY,
   value TEXT
 );
-CREATE TABLE IF NOT EXISTS approval_history(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  admin_id INTEGER,
-  old_status TEXT,
-  new_status TEXT NOT NULL,
-  notes TEXT,
-  created_at TEXT NOT NULL
-);
 CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id);
-CREATE INDEX IF NOT EXISTS idx_logs_proj ON deployment_logs(project_id);
-CREATE INDEX IF NOT EXISTS idx_envs_proj ON env_vars(project_id);
 CREATE INDEX IF NOT EXISTS idx_users_tg ON users(telegram_id);
 """
-
-MIGRATION_COLUMNS = [
-    ("users", "plan_expires_at", "TEXT"),
-    ("users", "trial_used", "INTEGER DEFAULT 0"),
-    ("users", "is_gifted", "INTEGER DEFAULT 0"),
-    ("projects", "approval_status", "TEXT DEFAULT 'pending'"),
-    ("projects", "reviewed_by", "INTEGER"),
-    ("projects", "reviewed_at", "TEXT"),
-    ("projects", "review_notes", "TEXT"),
-    ("projects", "rejection_reason", "TEXT"),
-    ("projects", "original_filename", "TEXT"),
-    ("projects", "upload_size", "INTEGER DEFAULT 0"),
-    ("projects", "submitted_at", "TEXT"),
-    ("projects", "file_ext", "TEXT"),
-    ("projects", "pkg_status", "TEXT DEFAULT 'pending'"),
-]
 
 DEFAULT_PLANS = [
     ("1m", "1 Month Starter", 30, 50, 2, 1),
@@ -298,25 +265,18 @@ DEFAULT_PLANS = [
 
 DEFAULT_SETTINGS = {
     "site_name": "PK Python Hosting 24/7",
-    "tagline": "Upload your bot. Auto-install packages. Stay online 24/7.",
     "owner": f"@{OWNER_USER}",
     "upi_id": UPI_ID,
+    "backup_upi_id": os.environ.get("BACKUP_UPI_ID", ""),
+    "payee_name": os.environ.get("PAYEE_NAME", "PK Python Hosting"),
     "updates_url": UPDATES_URL,
-    "announcement": "",
     "maintenance": "0",
     "upload_system_enabled": "1",
-    "new_user_upload_enabled": "1",
-    "existing_user_upload_enabled": "1",
-    "approval_required": "1",
     "auto_approval_enabled": "0",
-    "manual_approval_enabled": "1",
-    "python_upload_enabled": "1",
-    "zip_upload_enabled": "1",
-    "auto_install_packages": "1",
     "trial_enabled": "1",
-    "max_upload_mb": "50",
-    "max_projects_per_user": "10",
-    "pending_submission_limit": "3",
+    "auto_install_packages": "1",
+    "ocr_check_enabled": "1",
+    "bot_ram_limit_mb": "512",
 }
 
 
@@ -349,9 +309,19 @@ def migrate_db():
     try:
         cur = conn.cursor()
         cur.executescript(SCHEMA_BASE)
-        for table, col, decl in MIGRATION_COLUMNS:
-            if not _column_exists(cur, table, col):
-                cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        extra_cols = [
+            ("users", "plan_expires_at", "TEXT"),
+            ("users", "trial_used", "INTEGER DEFAULT 0"),
+            ("users", "is_gifted", "INTEGER DEFAULT 0"),
+    ("users", "lang", "TEXT DEFAULT 'en'"),
+            ("projects", "pkg_status", "TEXT DEFAULT 'pending'"),
+            ("payment_requests", "order_code", "TEXT"),
+            ("payment_requests", "photo_file_id", "TEXT"),
+            ("payment_requests", "photo_unique_id", "TEXT"),
+        ]
+        for t, col, decl in extra_cols:
+            if not _column_exists(cur, t, col):
+                cur.execute(f"ALTER TABLE {t} ADD COLUMN {col} {decl}")
         for code, name, days, price, max_p, ar in DEFAULT_PLANS:
             cur.execute(
                 "INSERT OR IGNORE INTO plans(code,name,days,price_inr,max_projects,auto_restart) "
@@ -359,23 +329,20 @@ def migrate_db():
         for k, v in DEFAULT_SETTINGS.items():
             cur.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
         conn.commit()
-        print("[migrate] V5 schema ok")
+        print("[migrate] V6 schema ready")
     finally:
         conn.close()
 
 
 def ensure_owner_is_admin():
-    try:
-        with db_ctx() as c:
-            if OWNER_ID:
-                row = c.execute("SELECT id FROM users WHERE telegram_id=?", (OWNER_ID,)).fetchone()
-                if row:
-                    c.execute("UPDATE users SET is_admin=1, plan='3m', max_projects=50 WHERE id=?", (row["id"],))
-            row2 = c.execute("SELECT id FROM users WHERE LOWER(username)=LOWER(?)", (OWNER_USER,)).fetchone()
-            if row2:
-                c.execute("UPDATE users SET is_admin=1, plan='3m', max_projects=50 WHERE id=?", (row2["id"],))
-    except Exception as e:
-        print(f"[bootstrap] {e}")
+    with db_ctx() as c:
+        if OWNER_ID:
+            row = c.execute("SELECT id FROM users WHERE telegram_id=?", (OWNER_ID,)).fetchone()
+            if row:
+                c.execute("UPDATE users SET is_admin=1, plan='3m', max_projects=50 WHERE id=?", (row["id"],))
+        row2 = c.execute("SELECT id FROM users WHERE LOWER(username)=LOWER(?)", (OWNER_USER,)).fetchone()
+        if row2:
+            c.execute("UPDATE users SET is_admin=1, plan='3m', max_projects=50 WHERE id=?", (row2["id"],))
 
 
 def get_or_create_tg_user(tg_user):
@@ -393,8 +360,7 @@ def get_or_create_tg_user(tg_user):
         cand = base_u
         idx = 1
         while c.execute("SELECT 1 FROM users WHERE LOWER(username)=LOWER(?)", (cand,)).fetchone():
-            cand = f"{base_u}_{idx}"
-            idx += 1
+            cand = f"{base_u}_{idx}"; idx += 1
         exp = (now_dt() + timedelta(days=365)).isoformat(timespec="seconds") if is_owner else None
         c.execute(
             "INSERT INTO users(username,password_hash,telegram_id,is_admin,plan,plan_expires_at,max_projects,created_at) "
@@ -414,44 +380,13 @@ def get_db():
 
 def close_db(e=None):
     db = g.pop("db", None)
-    if db:
-        db.close()
+    if db: db.close()
 
 
 def get_setting(key, default=None):
     with db_ctx() as c:
         row = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     return row["value"] if row else (default if default is not None else DEFAULT_SETTINGS.get(key))
-
-
-def setting_bool(key):
-    return str(get_setting(key)) in ("1", "true", "True", "on", "yes")
-
-
-def upload_config():
-    cfg = {
-        "upload_enabled":       setting_bool("upload_system_enabled"),
-        "new_user_upload":      setting_bool("new_user_upload_enabled"),
-        "existing_user_upload": setting_bool("existing_user_upload_enabled"),
-        "approval_required":    setting_bool("approval_required"),
-        "auto_approval":        setting_bool("auto_approval_enabled"),
-        "manual_approval":      setting_bool("manual_approval_enabled"),
-        "python_enabled":       setting_bool("python_upload_enabled"),
-        "zip_enabled":          setting_bool("zip_upload_enabled"),
-        "auto_install":         setting_bool("auto_install_packages"),
-        "max_upload_mb":        int(get_setting("max_upload_mb") or 50),
-        "max_projects":         int(get_setting("max_projects_per_user") or 10),
-        "pending_limit":        int(get_setting("pending_submission_limit") or 3),
-    }
-    if not cfg["approval_required"]:
-        cfg["effective_mode"] = "auto"
-    elif cfg["manual_approval"]:
-        cfg["effective_mode"] = "manual"
-    elif cfg["auto_approval"]:
-        cfg["effective_mode"] = "auto"
-    else:
-        cfg["effective_mode"] = "manual"
-    return cfg
 
 
 def is_user_plan_active(user_row) -> bool:
@@ -506,10 +441,8 @@ def activate_user_plan(user_id, plan_code, gifted=False, cursor=None):
         if u and u["plan_expires_at"]:
             try:
                 old = datetime.fromisoformat(u["plan_expires_at"])
-                if old.tzinfo is None:
-                    old = old.replace(tzinfo=timezone.utc)
-                if old > base:
-                    base = old
+                if old.tzinfo is None: old = old.replace(tzinfo=timezone.utc)
+                if old > base: base = old
             except Exception:
                 pass
         new_exp = (base + timedelta(days=plan["days"])).isoformat(timespec="seconds")
@@ -518,7 +451,7 @@ def activate_user_plan(user_id, plan_code, gifted=False, cursor=None):
             (plan["code"], new_exp, plan["max_projects"], 1 if gifted else 0, user_id)
         )
         c.execute("UPDATE projects SET auto_restart=? WHERE user_id=?", (plan["auto_restart"], user_id))
-        return new_exp, plan["name"]
+        return new_exp, plan["name"], plan["days"]
 
     if cursor is not None:
         return _run(cursor)
@@ -543,25 +476,50 @@ def activate_free_trial(user_id, hours=3):
         return exp
 
 
-def log_admin_action(admin_id, action, target=None, cursor=None):
-    sql = "INSERT INTO admin_logs(admin_id,action,target,created_at) VALUES(?,?,?,?)"
-    args = (str(admin_id), action, str(target) if target is not None else None, now_iso())
-    if cursor is not None:
-        cursor.execute(sql, args)
-        return
-    with db_ctx() as c:
-        c.execute(sql, args)
+# ─────────────────────────────────────────────────────────────────────────────
+# DYNAMIC UPI QR CODE GENERATOR
+# ─────────────────────────────────────────────────────────────────────────────
 
+def run_ocr_on_bytes(img_bytes: bytes) -> str:
+    if not OCR_AVAILABLE:
+        return ""
+    try:
+        img = Image.open(io.BytesIO(img_bytes))
+        return (pytesseract.image_to_string(img) or "").strip()
+    except Exception:
+        return ""
 
-def log_approval(project_id, admin_id, old_status, new_status, notes=None, cursor=None):
-    sql = ("INSERT INTO approval_history(project_id,admin_id,old_status,new_status,notes,created_at) "
-           "VALUES(?,?,?,?,?,?)")
-    args = (project_id, admin_id, old_status, new_status, notes, now_iso())
-    if cursor is not None:
-        cursor.execute(sql, args)
-        return
-    with db_ctx() as c:
-        c.execute(sql, args)
+def build_upi_uri(upi_id: str, amount_inr: int, note: str, payee_name: str = "PK Python Hosting") -> str:
+    from urllib.parse import quote
+    clean_upi = (upi_id or "").strip()
+    clean_note = re.sub(r"[^a-zA-Z0-9_\- ]", "", note or "PKHost")[:40]
+    return (
+        f"upi://pay?pa={quote(clean_upi)}"
+        f"&pn={quote(payee_name)}"
+        f"&am={int(amount_inr)}"
+        f"&cu=INR"
+        f"&tn={quote(clean_note)}"
+    )
+
+def generate_upi_qr_bytes(upi_id: str, amount_inr: int, note: str, payee_name: str = "PK Python Hosting") -> io.BytesIO:
+    upi_uri = build_upi_uri(upi_id, amount_inr, note, payee_name=payee_name)
+    buf = io.BytesIO()
+    if QR_AVAILABLE:
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=10,
+            border=3,
+        )
+        qr.add_data(upi_uri)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="#05050B", back_color="#FFFFFF")
+        img.save(buf, format="PNG")
+    else:
+        import base64
+        buf.write(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+    buf.seek(0)
+    return buf
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -656,7 +614,7 @@ class ProcessManager:
         with self.lock:
             self._check_and_clean(project_id)
             if project_id in self.procs:
-                raise RuntimeError("Project is already running")
+                raise RuntimeError("Bot is already running")
             entry = Path(cwd) / entry_point
             if not entry.exists():
                 raise RuntimeError(f"Entry point '{entry_point}' not found")
@@ -672,7 +630,6 @@ class ProcessManager:
                 env.pop(k, None)
             log_dir = LOGS_DIR / f"proj_{project_id}"
             log_dir.mkdir(exist_ok=True)
-            self._rotate_logs(log_dir)
             out = open(log_dir / "stdout.log", "a", encoding="utf-8", errors="replace")
             err = open(log_dir / "stderr.log", "a", encoding="utf-8", errors="replace")
             ts = f"\n═══ START {now_iso()} ═══\n"
@@ -685,12 +642,6 @@ class ProcessManager:
             self.procs[project_id] = proc
             threading.Thread(target=self._monitor, args=(project_id, proc), daemon=True).start()
             return proc
-
-    def _rotate_logs(self, log_dir):
-        for name in ("stdout.log", "stderr.log"):
-            f = log_dir / name
-            if f.exists() and f.stat().st_size > 5 * 1024 * 1024:
-                f.rename(log_dir / (name + ".old"))
 
     def _check_and_clean(self, project_id):
         p = self.procs.get(project_id)
@@ -719,11 +670,9 @@ class ProcessManager:
         try:
             with db_ctx() as c:
                 p = c.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
-                if not p or p["approval_status"] != "approved":
-                    return
+                if not p or p["approval_status"] != "approved": return
                 u = c.execute("SELECT * FROM users WHERE id=?", (p["user_id"],)).fetchone()
-                if not u or not is_user_plan_active(u):
-                    return
+                if not u or not is_user_plan_active(u): return
                 envs = {r["key"]: r["value"] for r in
                         c.execute("SELECT key,value FROM env_vars WHERE project_id=?", (project_id,))}
             proc = self.start(project_id, p["directory"], p["entry_point"], envs)
@@ -743,10 +692,8 @@ class ProcessManager:
                 return False
             try:
                 if sys.platform != "win32":
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                    except Exception:
-                        proc.terminate()
+                    try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except Exception: proc.terminate()
                 else:
                     proc.terminate()
                 proc.wait(timeout=3 if not force else 1)
@@ -757,12 +704,24 @@ class ProcessManager:
                     else:
                         proc.kill()
                     proc.wait(timeout=2)
-                except Exception:
-                    pass
-            except Exception:
-                pass
+                except Exception: pass
+            except Exception: pass
             self.procs.pop(project_id, None)
             return True
+
+
+    def check_ram_guard(self, project_id, limit_mb: float):
+        st = self.stats(project_id)
+        if st["alive"] and limit_mb > 0 and st["ram_mb"] > limit_mb:
+            log_dir = LOGS_DIR / f"proj_{project_id}"
+            log_dir.mkdir(exist_ok=True)
+            with open(log_dir / "stderr.log", "a", encoding="utf-8") as err:
+                err.write(f"\n[RAM GUARD] Exceeded {limit_mb}MB (actual {st['ram_mb']}MB) -> restarting\n")
+            self.stop(project_id, force=True)
+            time.sleep(0.5)
+            self._try_restart(project_id)
+            return True
+        return False
 
     def is_alive(self, project_id):
         with self.lock:
@@ -771,10 +730,8 @@ class ProcessManager:
 
     def shutdown_all(self):
         for pid in list(self.procs.keys()):
-            try:
-                self.stop(pid, force=True)
-            except Exception:
-                pass
+            try: self.stop(pid, force=True)
+            except Exception: pass
 
 
 manager = ProcessManager()
@@ -785,28 +742,21 @@ manager = ProcessManager()
 # ─────────────────────────────────────────────────────────────────────────────
 def safe_extract_zip(zip_path, dest):
     dest = Path(dest).resolve()
-    total = 0
-    count = 0
+    total = 0; count = 0
     with zipfile.ZipFile(zip_path) as zf:
         for info in zf.infolist():
             count += 1
             if count > MAX_FILES_ZIP:
-                raise ValueError(f"Archive has more than {MAX_FILES_ZIP} files")
+                raise ValueError(f"Archive has > {MAX_FILES_ZIP} files")
             name = info.filename
-            if not name or name.endswith("/"):
-                continue
+            if not name or name.endswith("/"): continue
             if name.startswith("/") or name.startswith("\\") or ".." in Path(name).parts:
                 raise ValueError(f"Illegal path: {name}")
-            if re.match(r"^[a-zA-Z]:", name):
-                raise ValueError(f"Illegal drive path: {name}")
-            if (info.external_attr >> 16) & 0xF000 == 0xA000:
-                raise ValueError(f"Symlink not allowed: {name}")
             total += info.file_size
             if total > MAX_EXTRACT_MB * 1024 * 1024:
                 raise ValueError(f"Extracted size > {MAX_EXTRACT_MB}MB")
         for info in zf.infolist():
-            if info.filename.endswith("/"):
-                continue
+            if info.filename.endswith("/"): continue
             target = (dest / info.filename).resolve()
             if not str(target).startswith(str(dest)):
                 raise ValueError(f"Path escape: {info.filename}")
@@ -834,8 +784,7 @@ def detect_imports(project_dir):
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                for a in node.names:
-                    found.add(a.name.split(".")[0])
+                for a in node.names: found.add(a.name.split(".")[0])
             elif isinstance(node, ast.ImportFrom):
                 if node.level == 0 and node.module:
                     found.add(node.module.split(".")[0])
@@ -855,11 +804,9 @@ def resolve_packages(project_dir):
                 reqs.append(line.split("#")[0].strip())
     pkgs = list(reqs)
     for mod in sorted(raw):
-        if mod in STDLIB or mod in local:
-            continue
+        if mod in STDLIB or mod in local: continue
         pkg = IMPORT_TO_PIP.get(mod, mod)
-        if pkg not in pkgs:
-            pkgs.append(pkg)
+        if pkg not in pkgs: pkgs.append(pkg)
     return pkgs
 
 
@@ -867,13 +814,11 @@ def detect_entry(project_dir):
     candidates = ["main.py", "bot.py", "app.py", "run.py", "index.py"]
     root = Path(project_dir)
     for c in candidates:
-        if (root / c).exists():
-            return c
+        if (root / c).exists(): return c
     subs = [d for d in root.iterdir() if d.is_dir()]
     if len(subs) == 1:
         for c in candidates:
-            if (subs[0] / c).exists():
-                return f"{subs[0].name}/{c}"
+            if (subs[0] / c).exists(): return f"{subs[0].name}/{c}"
     py_files = list(root.glob("*.py"))
     if len(py_files) == 1:
         return py_files[0].name
@@ -934,13 +879,11 @@ def restore_full_backup_zip(zip_path: Path) -> Path:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# TELEGRAM BOT (Screenshot-Inspired User UX + Full Admin Control + System Life)
+# TELEGRAM BOT (Express QR Checkout + Customer Explorer + System Life + Admin)
 # ─────────────────────────────────────────────────────────────────────────────
 tg_app = None
 _tg_loop = None
 _USER_STATE = {}
-_BLOCKED_CHATS = set()
-_BLOCKED_LOCK = threading.Lock()
 
 
 def _is_tg_admin(tid: str) -> bool:
@@ -949,10 +892,6 @@ def _is_tg_admin(tid: str) -> bool:
     with db_ctx() as c:
         r = c.execute("SELECT is_admin FROM users WHERE telegram_id=?", (str(tid),)).fetchone()
         return bool(r and r["is_admin"])
-
-
-def _is_super_admin(tid: str) -> bool:
-    return OWNER_ID != "" and str(tid) == OWNER_ID
 
 
 MAIN_MENU_KB = ReplyKeyboardMarkup(
@@ -988,18 +927,51 @@ def _welcome_text(u, active_bots: int) -> str:
     )
 
 
+def _plan_selector_text_and_kb(selected_code: str = "1m"):
+    pmap = {
+        "1m": ("1 MONTH HOSTING PASS", 50, 30, 2),
+        "2m": ("2 MONTHS HOSTING PASS", 99, 60, 5),
+        "3m": ("3 MONTHS HOSTING PASS", 139, 90, 10),
+    }
+    pname, amt, days, slots = pmap[selected_code]
+    per_day = round(amt / days, 2)
+    text = (
+        f"✦ <b>PK PYTHON HOSTING 24/7</b> ✦\n"
+        f"👑 <b>PLAN: {pname}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"💰 <b>Price:</b> ₹{amt} / {days} DAYS (₹{per_day}/day)\n"
+        f"⏳ <b>Validity:</b> {days} days • Up to {slots} Bots\n\n"
+        f"📅 <b>CHOOSE DURATION:</b>\n"
+        f"• 1 MONTH: <b>₹50</b> (30 DAYS • 2 BOTS)\n"
+        f"• 2 MONTHS: <b>₹99</b> (60 DAYS • 5 BOTS)\n"
+        f"• 3 MONTHS: <b>₹139</b> (90 DAYS • 10 BOTS)\n\n"
+        f"✨ <b>Included Perks:</b>\n"
+        f"✔️ Auto Package Installer (OCR, Telebot, Pyrogram)\n"
+        f"✔️ 24/7 Auto-Restart & Live Logs\n"
+        f"✔️ Full File Manager & Code Editor"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{'✅ ' if selected_code=='1m' else ''}1 MONTH • ₹50", callback_data="sel_1m")],
+        [InlineKeyboardButton(f"{'✅ ' if selected_code=='2m' else ''}2 MONTHS • ₹99", callback_data="sel_2m")],
+        [InlineKeyboardButton(f"{'✅ ' if selected_code=='3m' else ''}3 MONTHS • ₹139", callback_data="sel_3m")],
+        [InlineKeyboardButton(f"💳 SELECT PAYMENT (₹{amt})", callback_data=f"pay_qr_{selected_code}")],
+        [InlineKeyboardButton("◀ Back", callback_data="sub_back")],
+    ])
+    return text, kb
+
+
 def _admin_menu_kb() -> InlineKeyboardMarkup:
     with db_ctx() as c:
         pend = c.execute("SELECT COUNT(*) c FROM projects WHERE approval_status='pending'").fetchone()["c"]
         pay = c.execute("SELECT COUNT(*) c FROM payment_requests WHERE status='pending'").fetchone()["c"]
+        ucnt = c.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
     live_n = sum(1 for pid in list(manager.procs) if manager.is_alive(pid))
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"💓 System Life ({live_n} Live)", callback_data="adm_syslife")],
+        [InlineKeyboardButton(f"👥 Customers & Files ({ucnt})", callback_data="adm_cust_list_0")],
         [InlineKeyboardButton(f"🟡 Pending Bots ({pend})", callback_data="adm_pending"),
          InlineKeyboardButton(f"💳 Payments ({pay})", callback_data="adm_payments")],
         [InlineKeyboardButton("🎁 Gift / Revoke Plan", callback_data="adm_gift"),
-         InlineKeyboardButton("📁 Customer Files", callback_data="adm_files")],
-        [InlineKeyboardButton("👥 Users & Co-Admins", callback_data="adm_users"),
          InlineKeyboardButton("📢 Broadcast", callback_data="adm_broadcast")],
         [InlineKeyboardButton("📦 Full Backup Now", callback_data="adm_backup"),
          InlineKeyboardButton("♻️ Restore Latest", callback_data="adm_restore_ask")],
@@ -1059,7 +1031,7 @@ def _system_life_text_and_kb():
 
 def start_telegram_bot():
     if not TG_AVAILABLE or not BOT_TOKEN:
-        print("[telegram] disabled (no BOT_TOKEN or PTB not installed)")
+        print("[telegram] disabled (no BOT_TOKEN)")
         return
     global tg_app, _tg_loop
 
@@ -1071,22 +1043,15 @@ def start_telegram_bot():
             cnt = c.execute("SELECT COUNT(*) c FROM projects WHERE user_id=?", (u["id"],)).fetchone()["c"]
         await update.message.reply_text(_welcome_text(u, cnt), parse_mode="HTML", reply_markup=MAIN_MENU_KB)
 
-    async def cmd_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        if not ctx.args:
-            await update.message.reply_text("Usage: <code>/link username</code>", parse_mode="HTML")
-            return
-        username = ctx.args[0].strip()
+
+    async def cmd_lang(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         tid = str(update.effective_user.id)
+        u = get_or_create_tg_user(update.effective_user)
+        new_lang = "ta" if (u["lang"] or "en") == "en" else "en"
         with db_ctx() as c:
-            user = c.execute("SELECT id, username FROM users WHERE LOWER(username)=LOWER(?)", (username,)).fetchone()
-            if not user:
-                await update.message.reply_text("❌ User not found on web panel.")
-                return
-            c.execute("UPDATE users SET telegram_id=? WHERE id=?", (tid, user["id"]))
-        await update.message.reply_text(
-            f"✅ Linked account <b>{esc(user['username'])}</b> to Telegram ID <code>{tid}</code>",
-            parse_mode="HTML",
-        )
+            c.execute("UPDATE users SET lang=? WHERE id=?", (new_lang, u["id"]))
+        msg = "Tamil mode enabled!" if new_lang == "ta" else "English mode enabled!"
+        await update.message.reply_text(msg, reply_markup=MAIN_MENU_KB)
 
     async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         tid = str(update.effective_user.id)
@@ -1095,11 +1060,39 @@ def start_telegram_bot():
             return
         _USER_STATE.pop(tid, None)
         await update.message.reply_text(
-            "<blockquote>👑 <b>ADMIN CONTROL PANEL — V5</b>\n"
+            "<blockquote>👑 <b>ADMIN CONTROL PANEL — V6</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "Manage System Life, Approvals, Payments, Gifts, Backups & Users:</blockquote>",
+            "Control Customers, Files, System Life, Payments, Gifts & Backups:</blockquote>",
             parse_mode="HTML",
             reply_markup=_admin_menu_kb(),
+        )
+
+    async def handle_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        tid = str(update.effective_user.id)
+        st = _USER_STATE.get(tid)
+        if not st or st.get("action") != "await_screenshot":
+            return
+        photo = update.message.photo[-1]
+        uniq = photo.file_unique_id
+        with db_ctx() as c:
+            dup = c.execute("SELECT id FROM payment_requests WHERE photo_unique_id=?", (uniq,)).fetchone()
+        if dup:
+            await update.message.reply_text(
+                "⚠️ <b>Duplicate Screenshot Detected!</b> Please send a fresh payment screenshot.",
+                parse_mode="HTML",
+            )
+            return
+        st["action"] = "await_utr"
+        st["photo_file_id"] = photo.file_id
+        st["photo_unique_id"] = uniq
+        await update.message.reply_text(
+            "✦ <b>PK PYTHON HOSTING 24/7</b> ✦\n"
+            "✅ <b>SCREENSHOT ACCEPTED!</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "Now send your <b>12-digit UTR / Transaction ID</b> in text.\n"
+            "<i>(Find it under UPI transaction details)</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✖ Cancel", callback_data="pay_cancel")]]),
         )
 
     async def handle_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1247,26 +1240,26 @@ def start_telegram_bot():
             active = is_user_plan_active(u)
             d_left = plan_days_left(u)
             allowed, _ = can_renew_plan(u)
-            lock = "" if allowed else "🔒 "
-            status_block = (
-                f"✅ ACTIVE: <b>{u['plan'].upper()}</b>\n"
-                f"⏳ EXPIRES: <code>{(u['plan_expires_at'] or '—')[:19]}</code>\n"
-                f"📅 DAYS LEFT: <b>{d_left}</b>\n\n"
-                "🔒 RENEWAL IS LOCKED WHILE YOUR PLAN IS ACTIVE.\n"
-                "YOU CAN RENEW OR BUY A PLAN ONLY IN THE LAST 5 DAYS.\n"
-                "YOU WILL GET A REMINDER DAILY AT 6 AM, 12 PM AND 6 PM IN THE LAST 5 DAYS."
-            ) if active else "❌ NO ACTIVE PLAN — SELECT A PLAN BELOW TO ACTIVATE:"
-
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"{lock}1 MONTH - 50 INR (2 BOTS)", callback_data="buy_1m")],
-                [InlineKeyboardButton(f"{lock}2 MONTHS - 99 INR (5 BOTS)", callback_data="buy_2m")],
-                [InlineKeyboardButton(f"{lock}3 MONTHS - 139 INR (10 BOTS)", callback_data="buy_3m")],
-            ])
-            await update.message.reply_text(
-                f"<blockquote>💰 <b>SUBSCRIPTION PLANS</b> 💎\n━━━━━━━━━━━━━━━━━━\n{status_block}</blockquote>",
-                parse_mode="HTML",
-                reply_markup=kb,
-            )
+            if active and not allowed:
+                await update.message.reply_text(
+                    f"<blockquote>💰 <b>SUBSCRIPTION PLANS</b> 💎\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"✅ ACTIVE: <b>{u['plan'].upper()}</b>\n"
+                    f"⏳ EXPIRES: <code>{(u['plan_expires_at'] or '—')[:19]}</code>\n"
+                    f"📅 DAYS LEFT: <b>{d_left}</b>\n\n"
+                    f"🔒 RENEWAL IS LOCKED WHILE YOUR PLAN IS ACTIVE.\n"
+                    f"YOU CAN RENEW OR BUY A PLAN ONLY IN THE LAST 5 DAYS.\n"
+                    f"YOU WILL GET A REMINDER DAILY AT 6 AM, 12 PM AND 6 PM IN THE LAST 5 DAYS.</blockquote>",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🔒 1 MONTH - 50 INR (2 BOTS)", callback_data="locked_warn")],
+                        [InlineKeyboardButton("🔒 2 MONTHS - 99 INR (5 BOTS)", callback_data="locked_warn")],
+                        [InlineKeyboardButton("🔒 3 MONTHS - 139 INR (10 BOTS)", callback_data="locked_warn")],
+                    ]),
+                )
+            else:
+                ptxt, pkb = _plan_selector_text_and_kb("1m")
+                await update.message.reply_text(ptxt, parse_mode="HTML", reply_markup=pkb)
             return
 
         if txt == "HISTORY":
@@ -1277,7 +1270,8 @@ def start_telegram_bot():
                 return
             lines = ["<blockquote>🚚 <b>TRANSACTION HISTORY</b>\n━━━━━━━━━━━━━━━━━━"]
             for r in pays:
-                lines.append(f"• #{r['id']} | <b>{r['plan_code'].upper()}</b> (₹{r['amount_inr']}) | UTR: <code>{esc(r['utr_ref'])}</code> — <b>{r['status'].upper()}</b>")
+                oid = r["order_code"] or f"#{r['id']}"
+                lines.append(f"• <code>{oid}</code> | <b>{r['plan_code'].upper()}</b> (₹{r['amount_inr']}) | UTR: <code>{esc(r['utr_ref'])}</code> — <b>{r['status'].upper()}</b>")
             lines.append("</blockquote>")
             await update.message.reply_text("\n".join(lines), parse_mode="HTML")
             return
@@ -1337,34 +1331,76 @@ def start_telegram_bot():
             )
             return
 
+        # Interactive States
         st = _USER_STATE.get(tid)
         if not st:
             return
 
-        if st.get("action") == "submit_utr":
+        if st.get("action") == "await_screenshot":
+            await update.message.reply_text("📸 Please send the <b>payment screenshot photo</b> first (or click Cancel).", parse_mode="HTML")
+            return
+
+        if st.get("action") == "await_utr":
+            utr = re.sub(r"\s+", "", txt)[:30]
+            if len(utr) < 6:
+                await update.message.reply_text("❌ Invalid UTR / Transaction ID. Please send your valid 12-digit UTR number.")
+                return
             _USER_STATE.pop(tid, None)
-            utr = txt[:60]
+            order_code = f"P{datetime.now(IST).strftime('%y%m%d')}{secrets.randbelow(90000000)+10000000}"
             with db_ctx() as c:
                 cur = c.execute(
-                    "INSERT INTO payment_requests(user_id,plan_code,amount_inr,utr_ref,created_at) VALUES(?,?,?,?,?)",
-                    (u["id"], st["plan_code"], st["amount_inr"], utr, now_iso()),
+                    "INSERT INTO payment_requests(order_code,user_id,plan_code,amount_inr,utr_ref,photo_file_id,photo_unique_id,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (order_code, u["id"], st["plan_code"], st["amount_inr"], utr,
+                     st.get("photo_file_id"), st.get("photo_unique_id"), now_iso()),
                 )
                 rid = cur.lastrowid
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Approve Plan", callback_data=f"pay_ok_{rid}"),
+
+            # Notify Owner with Screenshot + Approval Buttons
+            admin_caption = (
+                f"✦ <b>PK PYTHON HOSTING 24/7</b> ✦\n"
+                f"🔔 <b>NEW HOSTING PAYMENT REQUEST</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"👤 <b>User ID:</b> <code>{tid}</code>\n"
+                f"🔗 <b>Username:</b> @{esc(u['username'])}\n"
+                f"👑 <b>Plan:</b> {st['plan_code'].upper()} ({st['days']}d)\n"
+                f"💰 <b>Amount:</b> ₹{st['amount_inr']}\n"
+                f"🔢 <b>UTR:</b> <code>{esc(utr)}</code>\n"
+                f"🔍 <b>Check:</b> 🟡 Manual Check Required\n"
+                f"🕒 <b>Time:</b> {fmt_ist()}\n"
+                f"🆔 <b>Req ID:</b> <code>{order_code}</code>"
+            )
+            admin_kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Approve & Activate", callback_data=f"pay_ok_{rid}"),
                  InlineKeyboardButton("❌ Reject", callback_data=f"pay_no_{rid}")],
             ])
-            tg_notify(
-                f"💳 <b>PAYMENT APPROVAL #{rid}</b>\n"
-                f"👤 User: @{esc(u['username'])} (<code>{tid}</code>)\n"
-                f"💎 Plan: <b>{st['plan_code'].upper()}</b> — ₹{st['amount_inr']}\n"
-                f"🧾 UTR: <code>{esc(utr)}</code>",
-                reply_markup=kb,
-            )
+            if st.get("photo_file_id") and TG_AVAILABLE and BOT_TOKEN and OWNER_ID and _tg_loop:
+                async def _send_photo_admin():
+                    try:
+                        await tg_app.bot.send_photo(
+                            chat_id=OWNER_ID,
+                            photo=st["photo_file_id"],
+                            caption=admin_caption,
+                            parse_mode="HTML",
+                            reply_markup=admin_kb,
+                        )
+                    except Exception:
+                        await tg_app.bot.send_message(chat_id=OWNER_ID, text=admin_caption, parse_mode="HTML", reply_markup=admin_kb)
+                asyncio.run_coroutine_threadsafe(_send_photo_admin(), _tg_loop)
+            else:
+                tg_notify(admin_caption, reply_markup=admin_kb)
+
             await update.message.reply_text(
-                f"✅ UTR <code>{esc(utr)}</code> submitted! Admin approval message sent. Your plan will activate shortly.",
+                f"✦ <b>PK PYTHON HOSTING 24/7</b> ✦\n"
+                f"🟡 <b>SUBMITTED FOR MANUAL VERIFICATION</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"🆔 <b>Request ID:</b> <code>{order_code}</code>\n"
+                f"🔢 <b>UTR:</b> <code>{esc(utr)}</code>\n\n"
+                f"Admin verify pannina udane plan activate aagum ✅",
                 parse_mode="HTML",
-                reply_markup=MAIN_MENU_KB,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("⏳ Check Live Status", callback_data=f"pay_status_{rid}")]
+                ]),
             )
             return
 
@@ -1393,12 +1429,27 @@ def start_telegram_bot():
                     await update.message.reply_text(f"🚫 Revoked plan & stopped bots for @{tu['username']}.", reply_markup=_admin_menu_kb())
                     return
                 try:
-                    exp, pname = activate_user_plan(tu["id"], pcode, gifted=True, cursor=c)
+                    exp, pname, _ = activate_user_plan(tu["id"], pcode, gifted=True, cursor=c)
                 except ValueError:
                     await update.message.reply_text("❌ Invalid plan code (use <code>1m</code>, <code>2m</code>, <code>3m</code>, or <code>revoke</code>).", parse_mode="HTML")
                     return
             tg_notify_user(tu["id"], f"🎁 <b>GIFT RECEIVED!</b>\nAdmin gifted you <b>{pname}</b> (valid till <code>{exp[:10]}</code>).")
             await update.message.reply_text(f"✅ Gifted <b>{pname}</b> to @{tu['username']} till {exp[:10]}.", parse_mode="HTML", reply_markup=_admin_menu_kb())
+            return
+
+        if st.get("action") == "set_upi_primary":
+            _USER_STATE.pop(tid, None)
+            with db_ctx() as c:
+                c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('upi_id',?)", (txt,))
+            await update.message.reply_text(f"✅ Primary UPI updated to <code>{esc(txt)}</code>. QR codes will use this now!", parse_mode="HTML", reply_markup=_admin_menu_kb())
+            return
+
+        if st.get("action") == "set_upi_backup":
+            _USER_STATE.pop(tid, None)
+            val = "" if txt.lower() == "none" else txt
+            with db_ctx() as c:
+                c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('backup_upi_id',?)", (val,))
+            await update.message.reply_text(f"✅ Backup UPI updated to <code>{esc(val or 'None')}</code>.", parse_mode="HTML", reply_markup=_admin_menu_kb())
             return
 
         if st.get("action") == "broadcast":
@@ -1420,6 +1471,128 @@ def start_telegram_bot():
         u = get_or_create_tg_user(update.effective_user)
         data = q.data
 
+        if data == "locked_warn":
+            await q.answer(f"🔒 Renewal locked! {plan_days_left(u)} days left (renew only in last 5 days).", show_alert=True)
+            return
+
+        # ── Express Plan Selector & QR Checkout ──────────────────────────────
+        if data in ("sel_1m", "sel_2m", "sel_3m"):
+            await q.answer()
+            code = data.split("_")[1]
+            ptxt, pkb = _plan_selector_text_and_kb(code)
+            await q.message.edit_text(ptxt, parse_mode="HTML", reply_markup=pkb)
+            return
+
+        if data == "sub_back":
+            await q.answer()
+            await q.message.delete()
+            return
+
+        if data.startswith("pay_qr_"):
+            allowed, reason = can_renew_plan(u)
+            if not allowed:
+                await q.answer(f"🔒 {reason}", show_alert=True)
+                return
+            await q.answer()
+            code = data.split("_")[-1]
+            pmap = {"1m": ("1 Month Hosting Pass", 50, 30), "2m": ("2 Months Hosting Pass", 99, 60), "3m": ("3 Months Hosting Pass", 139, 90)}
+            pname, amt, days = pmap[code]
+            upi = (get_setting("upi_id", UPI_ID) or UPI_ID).strip()
+            backup_upi = (get_setting("backup_upi_id", "") or "").strip()
+            payee = (get_setting("payee_name", "PK Python Hosting") or "PK Python Hosting").strip()
+            _USER_STATE[tid] = {"action": "await_screenshot", "plan_code": code, "amount_inr": amt, "days": days}
+            qr_buf = generate_upi_qr_bytes(upi, amt, f"PKHost_{code}_{tid}", payee_name=payee)
+            qr_note = "" if QR_AVAILABLE else "\n⚠️ <i>Install qrcode & Pillow for full QR image.</i>"
+            backup_line = f"\n🔁 <b>Backup UPI:</b> <code>{esc(backup_upi)}</code>" if backup_upi else ""
+            caption = (
+                f"✦ <b>PK PYTHON HOSTING 24/7</b> ✦\n"
+                f"💳 <b>EXPRESS UPI CHECKOUT (AUTO QR)</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"👑 <b>Plan:</b> {pname}\n"
+                f"⏳ <b>Validity:</b> {days} days\n"
+                f"💰 <b>Pay Exact:</b> ₹{amt}\n"
+                f"🏷 <b>Payee:</b> {esc(payee)}\n"
+                f"🏦 <b>UPI ID:</b> <code>{esc(upi)}</code>{backup_line}{qr_note}\n\n"
+                f"1️⃣ Scan QR & pay <b>₹{amt}</b>\n"
+                f"2️⃣ Send full <b>payment screenshot</b> here 📸\n"
+                f"3️⃣ Enter <b>12-digit UTR / Ref ID</b>"
+            )
+            kb_rows = [
+                [InlineKeyboardButton(f"📋 Copy UPI ID: {upi}", callback_data="copy_upi_hint")],
+            ]
+            if backup_upi:
+                kb_rows.append([InlineKeyboardButton(f"🔁 Backup QR (₹{amt})", callback_data=f"pay_qr_bak_{code}")])
+            kb_rows.append([
+                InlineKeyboardButton("◀ Back", callback_data="qr_back"),
+                InlineKeyboardButton("✖ Cancel", callback_data="pay_cancel"),
+            ])
+            kb = InlineKeyboardMarkup(kb_rows)
+            await q.message.reply_photo(photo=qr_buf, caption=caption, parse_mode="HTML", reply_markup=kb)
+            return
+
+        if data.startswith("pay_qr_bak_"):
+            allowed, reason = can_renew_plan(u)
+            if not allowed:
+                await q.answer(f"🔒 {reason}", show_alert=True)
+                return
+            await q.answer("Generating backup QR...")
+            code = data.split("_")[-1]
+            pmap = {"1m": ("1 Month Hosting Pass", 50, 30), "2m": ("2 Months Hosting Pass", 99, 60), "3m": ("3 Months Hosting Pass", 139, 90)}
+            pname, amt, days = pmap[code]
+            backup_upi = (get_setting("backup_upi_id", "") or get_setting("upi_id", UPI_ID)).strip()
+            payee = (get_setting("payee_name", "PK Python Hosting") or "PK Python Hosting").strip()
+            _USER_STATE[tid] = {"action": "await_screenshot", "plan_code": code, "amount_inr": amt, "days": days}
+            qr_buf = generate_upi_qr_bytes(backup_upi, amt, f"PKHost_BAK_{code}_{tid}", payee_name=payee)
+            await q.message.reply_photo(
+                photo=qr_buf,
+                caption=(
+                    f"🔁 <b>BACKUP UPI QR CHECKOUT</b>\n"
+                    f"👑 Plan: {pname} • 💰 ₹{amt}\n"
+                    f"🏦 UPI ID: <code>{esc(backup_upi)}</code>\n\n"
+                    "Scan QR & send payment screenshot 📸"
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✖ Cancel", callback_data="pay_cancel")]]),
+            )
+            return
+
+        if data == "copy_upi_hint":
+            upi = get_setting("upi_id", UPI_ID)
+            await q.answer(f"Tap the UPI ID in message to copy: {upi}", show_alert=True)
+            return
+
+        if data == "qr_back":
+            await q.answer()
+            _USER_STATE.pop(tid, None)
+            await q.message.delete()
+            ptxt, pkb = _plan_selector_text_and_kb("1m")
+            await q.message.reply_text(ptxt, parse_mode="HTML", reply_markup=pkb)
+            return
+
+        if data == "pay_cancel":
+            await q.answer("Cancelled")
+            _USER_STATE.pop(tid, None)
+            await q.message.edit_reply_markup(reply_markup=None)
+            await q.message.reply_text("❌ Payment checkout cancelled.", reply_markup=MAIN_MENU_KB)
+            return
+
+        if data.startswith("pay_status_"):
+            rid = int(data.split("_")[-1])
+            with db_ctx() as c:
+                pay = c.execute("SELECT * FROM payment_requests WHERE id=?", (rid,)).fetchone()
+            if not pay:
+                await q.answer("Request not found", show_alert=True)
+                return
+            st = pay["status"].upper()
+            if st == "PENDING":
+                await q.answer("⏳ Still waiting for admin verification. Please wait!", show_alert=True)
+            elif st == "APPROVED":
+                await q.answer("✅ Approved! Your plan is active.", show_alert=True)
+            else:
+                await q.answer("❌ Rejected by admin.", show_alert=True)
+            return
+
+        # ── User File Controls ───────────────────────────────────────────────
         if data.startswith("f_open_"):
             await q.answer()
             pid = int(data.split("_")[-1])
@@ -1505,27 +1678,7 @@ def start_telegram_bot():
             await q.message.edit_text("📁 <b>YOUR FILES:</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(btns))
             return
 
-        if data in ("buy_1m", "buy_2m", "buy_3m"):
-            allowed, reason = can_renew_plan(u)
-            if not allowed:
-                await q.answer(f"🔒 {reason}", show_alert=True)
-                return
-            await q.answer()
-            code = data.split("_")[1]
-            pmap = {"1m": ("1 Month Starter", 50, 30), "2m": ("2 Months Pro", 99, 60), "3m": ("3 Months Ultra", 139, 90)}
-            pname, amt, days = pmap[code]
-            upi = get_setting("upi_id", UPI_ID)
-            _USER_STATE[tid] = {"action": "submit_utr", "plan_code": code, "amount_inr": amt}
-            await q.message.edit_text(
-                f"💳 <b>BUY {pname.upper()}</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                f"💰 Amount: <b>₹{amt}</b> ({days} Days)\n"
-                f"🏦 Pay to UPI: <code>{esc(upi)}</code>\n\n"
-                "Payment pannittu, unga <b>12-Digit UTR / Transaction ID</b>-ah indha chat-la send pannunga:",
-                parse_mode="HTML",
-            )
-            return
-
+        # ── Admin Panel Callbacks ────────────────────────────────────────────
         await q.answer()
         if not _is_tg_admin(tid):
             await q.message.reply_text("⛔ Admin only.")
@@ -1533,11 +1686,146 @@ def start_telegram_bot():
 
         if data == "adm_home":
             _USER_STATE.pop(tid, None)
-            await q.message.edit_text("👑 <b>ADMIN CONTROL PANEL — V5</b>", parse_mode="HTML", reply_markup=_admin_menu_kb())
+            await q.message.edit_text("👑 <b>ADMIN CONTROL PANEL — V6</b>", parse_mode="HTML", reply_markup=_admin_menu_kb())
 
         elif data == "adm_syslife":
             txt, kb = _system_life_text_and_kb()
             await q.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
+
+        # ── Customers & Files Button Explorer (Every Customer -> Every File) ──
+        elif data.startswith("adm_cust_list_"):
+            page_idx = int(data.split("_")[-1])
+            per_page = 10
+            with db_ctx() as c:
+                total_u = c.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+                users = c.execute(
+                    "SELECT u.*, (SELECT COUNT(*) FROM projects p WHERE p.user_id=u.id) AS bot_cnt "
+                    "FROM users u ORDER BY u.id DESC LIMIT ? OFFSET ?",
+                    (per_page, page_idx * per_page)
+                ).fetchall()
+            btns = []
+            for r in users:
+                dot = "🟢" if is_user_plan_active(r) else "⚪"
+                btns.append([
+                    InlineKeyboardButton(
+                        f"{dot} @{r['username']} • {r['plan'].upper()} ({r['bot_cnt']} files)",
+                        callback_data=f"adm_cust_{r['id']}"
+                    )
+                ])
+            nav_row = []
+            if page_idx > 0:
+                nav_row.append(InlineKeyboardButton("⬅ Prev", callback_data=f"adm_cust_list_{page_idx-1}"))
+            if (page_idx + 1) * per_page < total_u:
+                nav_row.append(InlineKeyboardButton("Next ➡", callback_data=f"adm_cust_list_{page_idx+1}"))
+            if nav_row:
+                btns.append(nav_row)
+            btns.append([InlineKeyboardButton("🔙 Admin Home", callback_data="adm_home")])
+            await q.message.edit_text(
+                f"👥 <b>CUSTOMERS & FILES EXPLORER ({total_u} Users)</b>\n"
+                "Tap any customer to inspect their plan & hosted files:",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(btns),
+            )
+
+        elif data.startswith("adm_cust_"):
+            uid = int(data.split("_")[-1])
+            with db_ctx() as c:
+                cu = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+                projs = c.execute("SELECT * FROM projects WHERE user_id=? ORDER BY id DESC", (uid,)).fetchall()
+            if not cu:
+                await q.message.edit_text("❌ Customer not found.", reply_markup=_admin_menu_kb())
+                return
+            btns = []
+            for p in projs:
+                st = "🟢" if manager.is_alive(p["id"]) else ("🟡" if p["approval_status"] == "pending" else "🔴")
+                btns.append([
+                    InlineKeyboardButton(f"{st} #{p['id']} {p['name']} ({(p['file_ext'] or 'py').upper()})", callback_data=f"adm_file_{p['id']}")
+                ])
+            btns.append([
+                InlineKeyboardButton("🎁 Gift 1M", callback_data=f"adm_qgift_{uid}_1m"),
+                InlineKeyboardButton("🎁 Gift 2M", callback_data=f"adm_qgift_{uid}_2m"),
+                InlineKeyboardButton("🚫 Revoke", callback_data=f"adm_qgift_{uid}_revoke"),
+            ])
+            btns.append([InlineKeyboardButton("⬅ Back to Customers", callback_data="adm_cust_list_0")])
+            exp_s = (cu["plan_expires_at"] or "None")[:10]
+            await q.message.edit_text(
+                f"👤 <b>CUSTOMER: @{esc(cu['username'])}</b>\n"
+                f"🆔 TG ID: <code>{cu['telegram_id'] or cu['id']}</code>\n"
+                f"💎 Plan: <b>{cu['plan'].upper()}</b> (Exp: <code>{exp_s}</code>)\n"
+                f"📁 Files Hosted: <b>{len(projs)}/{cu['max_projects']}</b>\n\n"
+                "Tap any file below to control or view code:",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(btns),
+            )
+
+        elif data.startswith("adm_qgift_"):
+            parts = data.split("_")
+            uid, act_code = int(parts[2]), parts[3]
+            with db_ctx() as c:
+                cu = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+                if not cu:
+                    return
+                if act_code == "revoke":
+                    c.execute("UPDATE users SET plan='none', plan_expires_at=NULL, max_projects=0, is_gifted=0 WHERE id=?", (uid,))
+                    for p in c.execute("SELECT id FROM projects WHERE user_id=?", (uid,)).fetchall():
+                        manager.stop(p["id"], force=True)
+                    msg_txt = f"🚫 Revoked plan for @{cu['username']}."
+                else:
+                    exp, pname, _ = activate_user_plan(uid, act_code, gifted=True, cursor=c)
+                    tg_notify_user(uid, f"🎁 Admin gifted you <b>{pname}</b> (valid till <code>{exp[:10]}</code>)!")
+                    msg_txt = f"🎁 Gifted <b>{pname}</b> to @{cu['username']}!"
+            await q.message.edit_text(msg_txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back to Customer", callback_data=f"adm_cust_{uid}")]]))
+
+        elif data.startswith("adm_file_"):
+            pid = int(data.split("_")[-1])
+            with db_ctx() as c:
+                p = c.execute("SELECT p.*, u.username FROM projects p JOIN users u ON u.id=p.user_id WHERE p.id=?", (pid,)).fetchone()
+            if not p:
+                return
+            st = manager.stats(pid)
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📄 View Code", callback_data=f"adm_viewfile_{pid}"),
+                 InlineKeyboardButton("📦 Live Logs", callback_data=f"adm_log_{pid}")],
+                [InlineKeyboardButton("▶/🔄 Start/Rst", callback_data=f"adm_rst_{pid}"),
+                 InlineKeyboardButton("⏹ Stop", callback_data=f"adm_stop_{pid}")],
+                [InlineKeyboardButton("⬇ Download ZIP", callback_data=f"adm_dlzip_{pid}"),
+                 InlineKeyboardButton("🗑 Delete File", callback_data=f"adm_delfile_{pid}")],
+                [InlineKeyboardButton(f"⬅ Back to @{p['username']}", callback_data=f"adm_cust_{p['user_id']}")],
+            ])
+            await q.message.edit_text(
+                f"📁 <b>FILE #{pid}: {esc(p['name'])}</b>\n"
+                f"👤 Owner: @{esc(p['username'])}\n"
+                f"⚡ Status: <b>{'🟢 LIVE' if st['alive'] else '🔴 STOPPED'}</b> ({p['approval_status'].upper()})\n"
+                f"📊 RAM: {st['ram_mb']}MB | CPU: {st['cpu']}% | ⏱ {st['uptime']}",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+
+        elif data.startswith("adm_dlzip_"):
+            pid = int(data.split("_")[-1])
+            with db_ctx() as c:
+                p = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            if not p:
+                return
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for f in Path(p["directory"]).rglob("*"):
+                    if f.is_file() and "__pycache__" not in f.parts:
+                        zf.write(f, f.relative_to(p["directory"]))
+            buf.seek(0)
+            await q.message.reply_document(document=buf, filename=f"{p['name']}.zip", caption=f"📦 Project #{pid} ({p['name']})")
+
+        elif data.startswith("adm_delfile_"):
+            pid = int(data.split("_")[-1])
+            with db_ctx() as c:
+                p = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+                if p:
+                    uid = p["user_id"]
+                    manager.stop(pid, force=True)
+                    shutil.rmtree(p["directory"], ignore_errors=True)
+                    shutil.rmtree(VENVS_DIR / f"proj_{pid}", ignore_errors=True)
+                    c.execute("DELETE FROM projects WHERE id=?", (pid,))
+            await q.message.edit_text(f"🗑 Deleted project #{pid}.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data=f"adm_cust_{uid}")]]))
 
         elif data.startswith("adm_log_"):
             pid = int(data.split("_")[-1])
@@ -1608,20 +1896,20 @@ def start_telegram_bot():
         elif data == "adm_payments":
             with db_ctx() as c:
                 pay = c.execute(
-                    "SELECT r.*, u.username FROM payment_requests r JOIN users u ON u.id=r.user_id "
+                    "SELECT r.*, u.username, u.telegram_id FROM payment_requests r JOIN users u ON u.id=r.user_id "
                     "WHERE r.status='pending' ORDER BY r.id ASC LIMIT 1"
                 ).fetchone()
             if not pay:
                 await q.message.edit_text("✅ No pending payment requests.", reply_markup=_admin_menu_kb())
                 return
             kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Approve Plan", callback_data=f"pay_ok_{pay['id']}"),
+                [InlineKeyboardButton("✅ Approve & Activate", callback_data=f"pay_ok_{pay['id']}"),
                  InlineKeyboardButton("❌ Reject", callback_data=f"pay_no_{pay['id']}")],
                 [InlineKeyboardButton("🔙 Back", callback_data="adm_home")],
             ])
             await q.message.edit_text(
-                f"💳 <b>PAYMENT #{pay['id']}</b>\n"
-                f"👤 User: @{esc(pay['username'])}\n"
+                f"💳 <b>PAYMENT REQUEST {pay['order_code'] or '#'+str(pay['id'])}</b>\n"
+                f"👤 User: @{esc(pay['username'])} (<code>{pay['telegram_id']}</code>)\n"
                 f"💎 Plan: <b>{pay['plan_code'].upper()}</b> (₹{pay['amount_inr']})\n"
                 f"🧾 UTR: <code>{esc(pay['utr_ref'])}</code>",
                 parse_mode="HTML",
@@ -1635,19 +1923,45 @@ def start_telegram_bot():
                 if not pay or pay["status"] != "pending":
                     await q.message.edit_text("⚠️ Already processed!", reply_markup=_admin_menu_kb())
                     return
-                exp, pname = activate_user_plan(pay["user_id"], pay["plan_code"], cursor=c)
-                c.execute("UPDATE payment_requests SET status='approved' WHERE id=?", (rid,))
-            tg_notify_user(pay["user_id"], f"🎉 <b>{pname}</b> activated! Valid till <code>{exp[:10]}</code>.")
-            await q.message.edit_text(f"✅ Payment #{rid} approved & {pname} activated!", reply_markup=_admin_menu_kb())
+                u_row = c.execute("SELECT * FROM users WHERE id=?", (pay["user_id"],)).fetchone()
+                exp, pname, days = activate_user_plan(pay["user_id"], pay["plan_code"], cursor=c)
+                c.execute("UPDATE payment_requests SET status='approved', reviewed_by=? WHERE id=?", (tid, rid))
+
+            # Send Official Payment Receipt to Customer
+            oid = pay["order_code"] or f"P{rid}"
+            receipt_msg = (
+                f"✦ <b>PK PYTHON HOSTING 24/7</b> ✦\n"
+                f"🧾 <b>OFFICIAL HOSTING PAYMENT RECEIPT</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"🆔 <b>Order ID:</b> <code>{oid}</code>\n"
+                f"👤 <b>Member:</b> {esc(u_row['username'])} (<code>{u_row['telegram_id']}</code>)\n"
+                f"👑 <b>Plan:</b> {pname} ({days} Days)\n"
+                f"💰 <b>Paid Amount:</b> ₹{pay['amount_inr']} (UPI)\n"
+                f"🔢 <b>UTR / Ref ID:</b> <code>{esc(pay['utr_ref'])}</code>\n"
+                f"📅 <b>Activated On:</b> {fmt_ist()}\n"
+                f"⏳ <b>Valid Till:</b> <code>{exp[:10]}</code>\n"
+                f"✅ <b>Status:</b> PAID & VERIFIED\n\n"
+                f"👇 Send your <code>.py</code> or <code>.zip</code> bot file now to deploy!"
+            )
+            tg_notify_user(pay["user_id"], receipt_msg)
+            done_txt = f"✅ <b>APPROVED by Admin {tid}</b>\nOrder: <code>{oid}</code> • {pname} activated for @{u_row['username']}!"
+            if q.message.photo:
+                await q.message.edit_caption(caption=done_txt, parse_mode="HTML", reply_markup=_admin_menu_kb())
+            else:
+                await q.message.edit_text(done_txt, parse_mode="HTML", reply_markup=_admin_menu_kb())
 
         elif data.startswith("pay_no_"):
             rid = int(data.split("_")[-1])
             with db_ctx() as c:
                 pay = c.execute("SELECT * FROM payment_requests WHERE id=?", (rid,)).fetchone()
                 if pay and pay["status"] == "pending":
-                    c.execute("UPDATE payment_requests SET status='rejected' WHERE id=?", (rid,))
-                    tg_notify_user(pay["user_id"], "❌ Payment rejected by admin. Contact owner.")
-            await q.message.edit_text(f"❌ Payment #{rid} rejected.", reply_markup=_admin_menu_kb())
+                    c.execute("UPDATE payment_requests SET status='rejected', reviewed_by=? WHERE id=?", (tid, rid))
+                    tg_notify_user(pay["user_id"], "❌ Your payment request was rejected by admin. Contact owner.")
+            rej_txt = f"❌ Payment #{rid} rejected by Admin {tid}."
+            if q.message.photo:
+                await q.message.edit_caption(caption=rej_txt, reply_markup=_admin_menu_kb())
+            else:
+                await q.message.edit_text(rej_txt, reply_markup=_admin_menu_kb())
 
         elif data == "adm_gift":
             _USER_STATE[tid] = {"action": "gift_plan"}
@@ -1658,18 +1972,6 @@ def start_telegram_bot():
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="adm_home")]]),
             )
-
-        elif data == "adm_files":
-            with db_ctx() as c:
-                rows = c.execute(
-                    "SELECT p.*, u.username FROM projects p JOIN users u ON u.id=p.user_id ORDER BY p.id DESC LIMIT 15"
-                ).fetchall()
-            if not rows:
-                await q.message.edit_text("📭 No customer files uploaded yet.", reply_markup=_admin_menu_kb())
-                return
-            btns = [[InlineKeyboardButton(f"#{r['id']} {r['name']} (@{r['username']})", callback_data=f"adm_viewfile_{r['id']}")] for r in rows]
-            btns.append([InlineKeyboardButton("🔙 Back", callback_data="adm_home")])
-            await q.message.edit_text("📁 <b>CUSTOMER FILES INSPECTOR</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(btns))
 
         elif data.startswith("adm_viewfile_"):
             pid = int(data.split("_")[-1])
@@ -1683,15 +1985,6 @@ def start_telegram_bot():
                 f"📄 <b>#{pid} {esc(p['name'])}</b> (<code>{esc(p['entry_point'])}</code>)\n<pre>{esc(snippet)}</pre>",
                 parse_mode="HTML",
             )
-
-        elif data == "adm_users":
-            with db_ctx() as c:
-                users = c.execute("SELECT * FROM users ORDER BY id DESC LIMIT 20").fetchall()
-            lines = ["👥 <b>RECENT USERS</b>\n"]
-            for r in users:
-                role = "👑" if (OWNER_ID and str(r["telegram_id"]) == OWNER_ID) else ("🛡" if r["is_admin"] else "👤")
-                lines.append(f"{role} @{esc(r['username'])} (<code>{r['telegram_id'] or r['id']}</code>) — {r['plan'].upper()}")
-            await q.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=_admin_menu_kb())
 
         elif data == "adm_broadcast":
             _USER_STATE[tid] = {"action": "broadcast"}
@@ -1738,13 +2031,31 @@ def start_telegram_bot():
             up = "🟢 ON" if get_setting("upload_system_enabled", "1") == "1" else "🔴 OFF"
             aa = "🟢 ON" if get_setting("auto_approval_enabled", "0") == "1" else "🔴 OFF"
             mt = "🟢 ON" if get_setting("maintenance", "0") == "1" else "🔴 OFF"
+            upi_now = get_setting("upi_id", UPI_ID)
+            bak_now = get_setting("backup_upi_id", "") or "None"
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton(f"Uploads: {up}", callback_data="tgl_upload_system_enabled")],
                 [InlineKeyboardButton(f"Auto-Approval: {aa}", callback_data="tgl_auto_approval_enabled")],
                 [InlineKeyboardButton(f"Maintenance: {mt}", callback_data="tgl_maintenance")],
+                [InlineKeyboardButton("🏦 Set Primary UPI", callback_data="adm_set_upi"),
+                 InlineKeyboardButton("🔁 Set Backup UPI", callback_data="adm_set_bak_upi")],
                 [InlineKeyboardButton("🔙 Back", callback_data="adm_home")],
             ])
-            await q.message.edit_text("⚙️ <b>QUICK SYSTEM TOGGLES</b>", parse_mode="HTML", reply_markup=kb)
+            await q.message.edit_text(
+                f"⚙️ <b>QUICK SYSTEM TOGGLES & UPI</b>\n"
+                f"🏦 Primary UPI: <code>{esc(upi_now)}</code>\n"
+                f"🔁 Backup UPI: <code>{esc(bak_now)}</code>",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+
+        elif data == "adm_set_upi":
+            _USER_STATE[tid] = {"action": "set_upi_primary"}
+            await q.message.edit_text("🏦 Send the new <b>Primary UPI ID</b> (QR auto-updates):", parse_mode="HTML")
+
+        elif data == "adm_set_bak_upi":
+            _USER_STATE[tid] = {"action": "set_upi_backup"}
+            await q.message.edit_text("🔁 Send the <b>Backup UPI ID</b> (or <code>none</code> to clear):", parse_mode="HTML")
 
         elif data.startswith("tgl_"):
             key = data[4:]
@@ -1757,15 +2068,16 @@ def start_telegram_bot():
         global tg_app
         tg_app = ApplicationBuilder().token(BOT_TOKEN).build()
         tg_app.add_handler(CommandHandler("start", cmd_start))
-        tg_app.add_handler(CommandHandler("link", cmd_link))
         tg_app.add_handler(CommandHandler("admin", cmd_admin))
+        tg_app.add_handler(CommandHandler("lang", cmd_lang))
+        tg_app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
         tg_app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
         tg_app.add_handler(CallbackQueryHandler(on_callback))
         tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu_and_text))
         await tg_app.initialize()
         await tg_app.start()
         await tg_app.updater.start_polling()
-        print("[telegram] V5 commercial bot started")
+        print("[telegram] V6 commercial bot started")
         await asyncio.Event().wait()
 
     def thread_main():
@@ -1829,533 +2141,27 @@ def tg_notify_user(user_id, text: str):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FLASK APP + FULL WEB DASHBOARD, CODE EDITOR & ADMIN PANEL
+# FLASK WEB SERVER (Health + Live Overview)
 # ─────────────────────────────────────────────────────────────────────────────
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
-app.config.update(
-    MAX_CONTENT_LENGTH=MAX_UPLOAD_MB * 1024 * 1024,
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
-)
 app.teardown_appcontext(close_db)
 
 
-def csrf():
-    if "csrf" not in session:
-        session["csrf"] = secrets.token_hex(16)
-    return session["csrf"]
-
-
-def require_csrf():
-    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
-        tok = request.headers.get("X-CSRF-Token") or request.form.get("_csrf")
-        if not tok or tok != session.get("csrf"):
-            abort(403, "CSRF")
-
-
-def current_user():
-    uid = session.get("user_id")
-    if not uid:
-        return None
-    return get_db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-
-
-def login_required(f):
-    @wraps(f)
-    def w(*a, **k):
-        if not session.get("user_id"):
-            return jsonify({"error": "unauthorized"}), 401 if request.path.startswith("/api/") else redirect("/login")
-        return f(*a, **k)
-    return w
-
-
-def admin_required(f):
-    @wraps(f)
-    def w(*a, **k):
-        u = current_user()
-        if not u or not u["is_admin"]:
-            return jsonify({"error": "forbidden"}), 403
-        return f(*a, **k)
-    return w
-
-
-@app.before_request
-def _before():
-    csrf()
-
-
-def esc(s):
-    if s is None:
-        return ""
-    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#39;"))
-
-
-STYLE = """
-:root{
-  --bg:#05050B; --bg2:#090A12; --card:#10111D; --pri:#B45CFF; --cyan:#00D9FF;
-  --gold:#FFC928; --ok:#16D98B; --err:#FF4565; --txt:#fff; --mute:#8B8FA8;
-  --border:rgba(180,92,255,.18); --sidebar:#0B0C15;
-}
-*{box-sizing:border-box;margin:0;padding:0}
-html,body{background:var(--bg);color:var(--txt);
-  font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
-  min-height:100vh;line-height:1.5}
-a{color:var(--cyan);text-decoration:none}
-.container{max-width:1200px;margin:0 auto;padding:20px}
-.nav{position:sticky;top:0;z-index:100;display:flex;gap:12px;align-items:center;
-  padding:14px 20px;background:rgba(9,10,18,.9);backdrop-filter:blur(20px);
-  border-bottom:1px solid var(--border);flex-wrap:wrap}
-.nav .brand{font-size:18px;font-weight:800;
-  background:linear-gradient(135deg,var(--pri),var(--cyan));
-  -webkit-background-clip:text;-webkit-text-fill-color:transparent}
-.nav .spacer{flex:1}
-.btn{display:inline-flex;align-items:center;gap:6px;padding:10px 16px;border-radius:10px;
-  border:1px solid var(--border);background:linear-gradient(135deg,var(--pri),var(--cyan));
-  color:#fff;cursor:pointer;font-weight:600;font-size:13px;transition:all .2s}
-.btn.ghost{background:transparent;color:var(--txt)}
-.btn.ok{background:linear-gradient(135deg,var(--ok),#0fb870)}
-.btn.danger{background:linear-gradient(135deg,var(--err),#c2304a)}
-.btn.gold{background:linear-gradient(135deg,var(--gold),#e0a800);color:#111}
-.btn.sm{padding:6px 12px;font-size:12px}
-.btn:disabled{opacity:.45;cursor:not-allowed}
-.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:20px;margin-bottom:14px}
-.grid{display:grid;gap:14px}
-.g3{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
-.g4{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
-.muted{color:var(--mute);font-size:13px}
-input,textarea,select{width:100%;padding:11px 14px;border-radius:10px;
-  background:var(--bg2);border:1px solid var(--border);color:var(--txt);font-size:14px;outline:none}
-textarea.code{font-family:'SF Mono',Menlo,Consolas,monospace;font-size:13px;line-height:1.5;background:#020206;color:#d6f5d6}
-.badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;font-weight:700}
-.badge.running,.badge.approved,.badge.ready{background:rgba(22,217,139,.15);color:var(--ok)}
-.badge.stopped{background:rgba(139,143,168,.15);color:var(--mute)}
-.badge.crashed,.badge.failed,.badge.rejected{background:rgba(255,69,101,.15);color:var(--err)}
-.badge.pending,.badge.installing{background:rgba(255,201,40,.15);color:var(--gold)}
-.stat{background:var(--card);padding:18px;border-radius:14px;border:1px solid var(--border)}
-.stat .v{font-size:22px;font-weight:800;background:linear-gradient(135deg,var(--pri),var(--cyan));
-  -webkit-background-clip:text;-webkit-text-fill-color:transparent}
-.stat .l{color:var(--mute);font-size:11px;text-transform:uppercase;margin-top:4px}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:10px;text-align:left;border-bottom:1px solid var(--border)}
-th{color:var(--mute);font-size:11px;text-transform:uppercase}
-.mono{font-family:'SF Mono',Menlo,Consolas,monospace;font-size:12px}
-.log{background:#000;color:#a0e0a0;padding:14px;border-radius:10px;font-family:monospace;
-  font-size:12px;max-height:380px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;border:1px solid var(--border)}
-.toast{position:fixed;top:20px;right:20px;padding:14px 20px;border-radius:12px;
-  background:var(--card);border:1px solid var(--ok);z-index:99999;max-width:340px}
-.toast.err{border-color:var(--err)}
-.tab{display:flex;gap:6px;border-bottom:1px solid var(--border);margin-bottom:16px;overflow-x:auto}
-.tab button{padding:10px 16px;background:none;border:none;color:var(--mute);border-bottom:2px solid transparent;cursor:pointer}
-.tab button.on{color:var(--pri);border-bottom-color:var(--pri)}
-.pane{display:none}.pane.on{display:block}
-.drop{border:2px dashed var(--border);border-radius:14px;padding:36px;text-align:center;cursor:pointer}
-.admin-wrap{display:grid;grid-template-columns:240px 1fr;min-height:calc(100vh - 60px)}
-.admin-side{background:var(--sidebar);border-right:1px solid var(--border);padding:16px 10px}
-.admin-side a{display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:10px;color:var(--txt);font-size:13px;margin:2px 0}
-.admin-side a.on{background:rgba(180,92,255,.22);border:1px solid var(--border)}
-.admin-main{padding:24px;overflow-x:auto}
-@media(max-width:760px){.admin-wrap{grid-template-columns:1fr}.admin-side{display:flex;overflow-x:auto}}
-"""
-
-JS = """
-async function api(method,url,body,isForm){
-  const opts={method,headers:{}};
-  const c=document.querySelector('meta[name="csrf"]')?.content;
-  if(c) opts.headers['X-CSRF-Token']=c;
-  if(isForm){opts.body=body;}
-  else if(body){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
-  const r=await fetch(url,opts);
-  let d; try{d=await r.json();}catch(e){d={error:'bad response'};}
-  if(!r.ok) throw new Error(d.error||('HTTP '+r.status));
-  return d;
-}
-function toast(m,t='ok'){
-  const el=document.createElement('div');el.className='toast '+(t==='err'?'err':'');el.textContent=m;
-  document.body.appendChild(el);setTimeout(()=>el.remove(),3500);
-}
-async function doLogout(){try{await api('POST','/api/logout');}catch(e){}location.href='/login';}
-"""
-
-
-def page(title, body, user=None, extra_js="", nav_override=None):
-    s = {r["key"]: r["value"] for r in get_db().execute("SELECT key,value FROM settings")}
-    if s.get("maintenance") == "1" and (not user or not user["is_admin"]):
-        return "<html><body style='background:#05050B;color:#fff;padding:40px;text-align:center'><h1>🔧 Under Maintenance</h1></body></html>", 503
-    if nav_override:
-        nav = nav_override
-    elif user:
-        adm = '<a href="/admin" style="color:var(--gold)">👑 Admin</a>' if user["is_admin"] else ""
-        nav = f"""
-        <div class="nav">
-          <span class="brand">⚡ {esc(s.get('site_name','PK Cloud Host'))} V5</span>
-          <div class="spacer"></div>
-          <a href="/dashboard">Dashboard</a>
-          <a href="/upload">Upload</a>
-          <a href="/plans" style="color:var(--gold)">💎 Plans</a>
-          {adm}
-          <span class="muted">@{esc(user['username'])}</span>
-          <button class="btn ghost sm" onclick="doLogout()">Logout</button>
-        </div>"""
-    else:
-        nav = f"""
-        <div class="nav">
-          <span class="brand">⚡ {esc(s.get('site_name','PK Cloud Host'))} V5</span>
-          <div class="spacer"></div>
-          <a href="/plans">💎 Pricing</a>
-          <a href="/login">Login</a>
-          <a href="/register" class="btn sm">Sign Up</a>
-        </div>"""
-    return f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)}</title><meta name="csrf" content="{csrf()}"><style>{STYLE}</style></head>
-<body>{nav}{body}<script>{JS}{extra_js}</script></body></html>"""
-
-
 @app.route("/")
-def page_index():
-    if session.get("user_id"):
-        return redirect("/dashboard")
-    plans = get_db().execute("SELECT * FROM plans WHERE active=1 AND price_inr>0 ORDER BY price_inr").fetchall()
-    p_cards = "".join(
-        f'<div class="card" style="text-align:center">'
-        f'<h3>{esc(p["name"])}</h3>'
-        f'<div style="font-size:32px;font-weight:800;color:var(--gold);margin:10px 0">₹{p["price_inr"]}</div>'
-        f'<div class="muted">{p["days"]} Days Validity • Up to {p["max_projects"]} Bots</div>'
-        f'<a href="/register" class="btn" style="margin-top:12px">Get Started</a></div>'
-        for p in plans
+def index():
+    live_n = sum(1 for pid in list(manager.procs) if manager.is_alive(pid))
+    return (
+        "<html><body style='background:#05050B;color:#fff;font-family:sans-serif;text-align:center;padding:60px'>"
+        "<h1>⚡ PK Python Hosting 24/7 — V6</h1>"
+        f"<p>Live Running Bots: <b>{live_n}</b></p>"
+        "<p>Open the Telegram Bot to buy plans via Express QR Checkout, upload files, and control your bots.</p>"
+        "</body></html>"
     )
-    body = f"""<div class="container">
-      <div style="text-align:center;padding:50px 10px">
-        <h1 style="font-size:36px;background:linear-gradient(135deg,var(--pri),var(--cyan));-webkit-background-clip:text;-webkit-text-fill-color:transparent">
-          ⚡ PK Python Hosting 24/7 — V5
-        </h1>
-        <p class="muted" style="margin:12px 0 24px">Upload your Telegram Bot (.py or .zip). Packages auto-install. Stay online 24/7.</p>
-        <a href="/register" class="btn">🚀 Create Account</a>
-        <a href="/login" class="btn ghost">🔑 Login</a>
-      </div>
-      <div class="grid g3">{p_cards}</div>
-    </div>"""
-    return page("Home", body)
 
 
-@app.route("/register")
-def page_register():
-    body = """<div class="container"><div class="card" style="max-width:400px;margin:50px auto">
-      <h2>📝 Create Account</h2>
-      <div style="margin-top:14px"><label class="muted">Username</label><input id="u" placeholder="username"></div>
-      <div style="margin-top:12px"><label class="muted">Password (8+ chars)</label><input id="p" type="password"></div>
-      <button class="btn" style="width:100%;margin-top:18px;justify-content:center" onclick="reg()">Create Account</button>
-    </div></div>"""
-    js = """async function reg(){
-      const u=document.getElementById('u').value.trim(), p=document.getElementById('p').value;
-      try{await api('POST','/api/register',{username:u,password:p});toast('Account created!');setTimeout(()=>location.href='/dashboard',500);}
-      catch(e){toast(e.message,'err');}
-    }"""
-    return page("Register", body, extra_js=js)
 
-
-@app.route("/login")
-def page_login():
-    body = """<div class="container"><div class="card" style="max-width:400px;margin:50px auto">
-      <h2>🔑 Login</h2>
-      <div style="margin-top:14px"><label class="muted">Username</label><input id="u"></div>
-      <div style="margin-top:12px"><label class="muted">Password</label><input id="p" type="password"></div>
-      <button class="btn" style="width:100%;margin-top:18px;justify-content:center" onclick="log()">Login</button>
-    </div></div>"""
-    js = """async function log(){
-      const u=document.getElementById('u').value.trim(), p=document.getElementById('p').value;
-      try{await api('POST','/api/login',{username:u,password:p,remember:true});location.href='/dashboard';}
-      catch(e){toast(e.message,'err');}
-    }"""
-    return page("Login", body, extra_js=js)
-
-
-@app.route("/api/register", methods=["POST"])
-def api_register():
-    require_csrf()
-    d = request.get_json() or {}
-    u = (d.get("username") or "").strip()
-    p = d.get("password") or ""
-    if not re.match(r"^[a-zA-Z0-9_]{3,32}$", u):
-        return jsonify({"error": "Invalid username (3-32 chars)"}), 400
-    if len(p) < 8:
-        return jsonify({"error": "Password min 8 chars"}), 400
-    db = get_db()
-    if db.execute("SELECT 1 FROM users WHERE LOWER(username)=LOWER(?)", (u,)).fetchone():
-        return jsonify({"error": "Username already taken"}), 400
-    is_first = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] == 0
-    is_admin = int(is_first or u.lower() == OWNER_USER.lower())
-    exp = (now_dt() + timedelta(days=365)).isoformat(timespec="seconds") if is_admin else None
-    db.execute(
-        "INSERT INTO users(username,password_hash,is_admin,plan,plan_expires_at,max_projects,created_at) "
-        "VALUES(?,?,?,?,?,?,?)",
-        (u, generate_password_hash(p), is_admin, "3m" if is_admin else "none", exp, 50 if is_admin else 0, now_iso())
-    )
-    db.commit()
-    return jsonify({"ok": True})
-
-
-@app.route("/api/login", methods=["POST"])
-def api_login():
-    require_csrf()
-    d = request.get_json() or {}
-    u = (d.get("username") or "").strip()
-    p = d.get("password") or ""
-    db = get_db()
-    row = db.execute("SELECT * FROM users WHERE LOWER(username)=LOWER(?)", (u,)).fetchone()
-    if not row or not check_password_hash(row["password_hash"], p):
-        return jsonify({"error": "Invalid credentials"}), 401
-    if row["suspended"]:
-        return jsonify({"error": "Account suspended"}), 403
-    session.permanent = True
-    session["user_id"] = row["id"]
-    db.execute("UPDATE users SET last_login=? WHERE id=?", (now_iso(), row["id"]))
-    db.commit()
-    return jsonify({"ok": True})
-
-
-@app.route("/api/logout", methods=["POST"])
-def api_logout():
-    session.clear()
-    return jsonify({"ok": True})
-
-
-@app.route("/plans")
-def page_plans():
-    u = current_user()
-    db = get_db()
-    plans = db.execute("SELECT * FROM plans WHERE active=1 AND price_inr>0 ORDER BY price_inr").fetchall()
-    upi = get_setting("upi_id", UPI_ID)
-    allowed, lock_msg = can_renew_plan(u) if u else (True, "")
-    lock_note = "" if allowed else f'<div class="card" style="border-color:var(--gold);color:var(--gold)">🔒 {esc(lock_msg)}</div>'
-    cards = "".join(
-        f'<div class="card" style="text-align:center">'
-        f'<h3>{esc(p["name"])}</h3>'
-        f'<div style="font-size:32px;font-weight:800;color:var(--gold);margin:10px 0">₹{p["price_inr"]}</div>'
-        f'<div class="muted">{p["days"]} Days • Max {p["max_projects"]} Bots</div>'
-        f'<button class="btn gold" style="margin-top:14px" onclick="selectPlan(\'{p["code"]}\',{p["price_inr"]})" {"" if allowed else "disabled"}>Select Plan</button>'
-        f'</div>' for p in plans
-    )
-    body = f"""<div class="container">
-      <h1 style="margin-bottom:16px">💎 Subscription Plans</h1>
-      {lock_note}
-      <div class="grid g3">{cards}</div>
-      <div class="card" id="pay-box" style="display:none;margin-top:16px">
-        <h3>💳 Complete UPI Payment</h3>
-        <p style="margin:8px 0">Pay <b id="pay-amt" style="color:var(--gold)"></b> to UPI ID: <code style="font-size:16px">{esc(upi)}</code></p>
-        <input id="pcode" type="hidden">
-        <div style="margin-top:10px"><label class="muted">Enter 12-Digit UPI Transaction ID / UTR Number</label>
-          <input id="utr" placeholder="e.g. 435612987654"></div>
-        <button class="btn ok" style="margin-top:14px" onclick="submitPay()">Submit Payment Proof</button>
-      </div>
-    </div>"""
-    js = """
-    function selectPlan(code, amt){
-      document.getElementById('pay-box').style.display='block';
-      document.getElementById('pcode').value=code;
-      document.getElementById('pay-amt').textContent='₹'+amt;
-    }
-    async function submitPay(){
-      const code=document.getElementById('pcode').value, utr=document.getElementById('utr').value.trim();
-      if(!utr) return toast('Enter UTR number','err');
-      try{await api('POST','/api/plans/buy',{plan_code:code,utr_ref:utr});toast('Submitted! Admin will activate shortly.');}
-      catch(e){toast(e.message,'err');}
-    }"""
-    return page("Hosting Plans", body, user=u, extra_js=js)
-
-
-@app.route("/api/plans/buy", methods=["POST"])
-@login_required
-def api_plans_buy():
-    require_csrf()
-    u = current_user()
-    allowed, reason = can_renew_plan(u)
-    if not allowed:
-        return jsonify({"error": f"Renewal locked: {reason}"}), 403
-    d = request.get_json() or {}
-    code = (d.get("plan_code") or "").strip()
-    utr = (d.get("utr_ref") or "").strip()[:60]
-    if not utr:
-        return jsonify({"error": "UTR reference required"}), 400
-    db = get_db()
-    plan = db.execute("SELECT * FROM plans WHERE code=? AND active=1", (code,)).fetchone()
-    if not plan:
-        return jsonify({"error": "Invalid plan"}), 400
-    cur = db.execute(
-        "INSERT INTO payment_requests(user_id,plan_code,amount_inr,utr_ref,created_at) VALUES(?,?,?,?,?)",
-        (u["id"], code, plan["price_inr"], utr, now_iso())
-    )
-    rid = cur.lastrowid
-    db.commit()
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Approve Plan", callback_data=f"pay_ok_{rid}"),
-         InlineKeyboardButton("❌ Reject", callback_data=f"pay_no_{rid}")],
-    ]) if TG_AVAILABLE else None
-    tg_notify(
-        f"💳 <b>PAYMENT APPROVAL #{rid}</b>\n"
-        f"👤 User: @{esc(u['username'])}\n"
-        f"💎 Plan: <b>{esc(plan['name'])}</b> (₹{plan['price_inr']})\n"
-        f"🧾 UTR: <code>{esc(utr)}</code>",
-        reply_markup=kb,
-    )
-    return jsonify({"ok": True})
-
-
-@app.route("/dashboard")
-@login_required
-def page_dashboard():
-    u = current_user()
-    db = get_db()
-    projs = db.execute("SELECT * FROM projects WHERE user_id=? ORDER BY id DESC", (u["id"],)).fetchall()
-    active = is_user_plan_active(u)
-    exp_str = (u["plan_expires_at"] or "None")[:10]
-    cards = ""
-    for p in projs:
-        st_info = manager.stats(p["id"])
-        alive = st_info["alive"]
-        appr = p["approval_status"] or "pending"
-        can_start = (not alive and appr == "approved" and active)
-        cards += f"""
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px">
-            <div>
-              <div style="font-size:17px;font-weight:700">
-                {esc(p['name'])}
-                <span class="badge {appr}">{appr.upper()}</span>
-                <span class="badge {'running' if alive else 'stopped'}">{'● LIVE' if alive else '● STOPPED'}</span>
-              </div>
-              <div class="muted mono" style="margin-top:6px">
-                Entry: {esc(p['entry_point'] or '—')} • RAM: {st_info['ram_mb']} MB • CPU: {st_info['cpu']}% • Uptime: {st_info['uptime']}
-              </div>
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn sm ok" onclick="startP({p['id']})" {'' if can_start else 'disabled'}>▶ Start</button>
-              <button class="btn sm ghost" onclick="stopP({p['id']})" {'' if alive else 'disabled'}>⏹ Stop</button>
-              <a class="btn sm" href="/project/{p['id']}">⚙ Manage & Files</a>
-            </div>
-          </div>
-        </div>"""
-    body = f"""<div class="container">
-      <div class="grid g4" style="margin-bottom:20px">
-        <div class="stat"><div class="v">{esc(u['plan'].upper())}</div><div class="l">Plan (Exp: {exp_str})</div></div>
-        <div class="stat"><div class="v">{len(projs)} / {u['max_projects']}</div><div class="l">Bot Slots</div></div>
-        <div class="stat"><div class="v">{sum(1 for p in projs if manager.is_alive(p['id']))}</div><div class="l">Live Bots</div></div>
-        <div class="stat"><div class="v"><a href="/plans" style="font-size:16px">Upgrade ↗</a></div><div class="l">Subscription</div></div>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
-        <h2>📦 My Bots</h2>
-        <a href="/upload" class="btn">+ Upload New Bot</a>
-      </div>
-      {cards or '<div class="card" style="text-align:center;padding:40px">📭 No bots yet. <a href="/upload">Upload your first bot!</a></div>'}
-    </div>"""
-    js = """
-    async function startP(id){try{await api('POST','/api/project/'+id+'/start');toast('Starting...');setTimeout(()=>location.reload(),800);}catch(e){toast(e.message,'err');}}
-    async function stopP(id){try{await api('POST','/api/project/'+id+'/stop');toast('Stopped');setTimeout(()=>location.reload(),600);}catch(e){toast(e.message,'err');}}
-    """
-    return page("Dashboard", body, user=u, extra_js=js)
-
-
-@app.route("/upload")
-@login_required
-def page_upload():
-    u = current_user()
-    body = """<div class="container"><div class="card">
-      <h2>📤 Upload Bot (.py or .zip)</h2>
-      <div><label class="muted">Bot Name</label><input id="n" placeholder="My Telegram Bot"></div>
-      <div style="margin-top:14px">
-        <div class="drop" onclick="document.getElementById('f').click()">
-          <div style="font-size:32px">📁</div>
-          <div style="font-weight:600;margin-top:6px">Click to select .py or .zip file</div>
-          <div id="fname" style="margin-top:8px;color:var(--cyan);font-weight:700"></div>
-        </div>
-        <input type="file" id="f" accept=".py,.zip" style="display:none" onchange="pick(this.files[0])">
-      </div>
-      <button class="btn" style="width:100%;margin-top:18px;justify-content:center" onclick="up(this)">⚡ Upload & Auto-Setup</button>
-    </div></div>"""
-    js = """
-    let file=null;
-    function pick(f){if(f){file=f;document.getElementById('fname').textContent='📎 '+f.name;}}
-    async function up(btn){
-      const n=document.getElementById('n').value.trim();
-      if(!n||!file) return toast('Name and file required','err');
-      btn.disabled=true;
-      const fd=new FormData();
-      fd.append('file',file); fd.append('name',n);
-      fd.append('_csrf',document.querySelector('meta[name="csrf"]').content);
-      try{
-        const r=await fetch('/api/project/create',{method:'POST',body:fd});
-        const j=await r.json();
-        if(!r.ok) throw new Error(j.error||'Failed');
-        location.href='/project/'+j.project_id;
-      }catch(e){toast(e.message,'err');btn.disabled=false;}
-    }"""
-    return page("Upload Bot", body, user=u, extra_js=js)
-
-
-@app.route("/api/project/create", methods=["POST"])
-@login_required
-def api_create_project():
-    require_csrf()
-    u = current_user()
-    db = get_db()
-    cfg = upload_config()
-    if not cfg["upload_enabled"] and not u["is_admin"]:
-        return jsonify({"error": "Uploads currently disabled by admin"}), 403
-    if not is_user_plan_active(u):
-        return jsonify({"error": "Your plan has expired. Please renew first."}), 403
-    count = db.execute("SELECT COUNT(*) c FROM projects WHERE user_id=?", (u["id"],)).fetchone()["c"]
-    if count >= u["max_projects"] and not u["is_admin"]:
-        return jsonify({"error": f"Bot slot limit reached ({u['max_projects']})"}), 400
-
-    name = (request.form.get("name") or "").strip()[:100]
-    f = request.files.get("file")
-    if not name or not f or not f.filename:
-        return jsonify({"error": "Name and file required"}), 400
-    fn = f.filename.lower()
-    if not (fn.endswith(".py") or fn.endswith(".zip")):
-        return jsonify({"error": "Only .py or .zip allowed"}), 400
-
-    proj_dir = PROJECTS_DIR / f"{u['id']}_{uuid.uuid4().hex[:10]}"
-    proj_dir.mkdir(parents=True, exist_ok=True)
-    tmp = proj_dir / "_upload"
-    try:
-        f.save(str(tmp))
-        fsize = tmp.stat().st_size
-        if fn.endswith(".zip"):
-            safe_extract_zip(tmp, proj_dir)
-            tmp.unlink()
-        else:
-            shutil.move(str(tmp), str(proj_dir / f.filename))
-        entry = detect_entry(proj_dir)
-        if not entry:
-            shutil.rmtree(proj_dir, ignore_errors=True)
-            return jsonify({"error": "No entry Python file found"}), 400
-        warnings = scan_dangerous_code(proj_dir)
-        notes = "; ".join(warnings) if warnings else "Clean scan"
-        appr = "approved" if (u["is_admin"] or cfg["effective_mode"] == "auto") else "pending"
-        cur = db.execute(
-            "INSERT INTO projects(user_id,name,entry_point,directory,approval_status,"
-            "review_notes,original_filename,upload_size,submitted_at,file_ext,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (u["id"], name, entry, str(proj_dir), appr, notes, f.filename, fsize, now_iso(),
-             "zip" if fn.endswith(".zip") else "py", now_iso())
-        )
-        pid = cur.lastrowid
-        packages = resolve_packages(proj_dir)
-        for pkg in packages:
-            db.execute("INSERT INTO project_packages(project_id,package) VALUES(?,?)", (pid, pkg))
-        db.commit()
-        if appr == "approved" and cfg["auto_install"]:
-            manager.auto_install_background(pid, auto_start_after=True)
-        return jsonify({"ok": True, "project_id": pid, "detected_packages": packages})
-    except Exception as e:
-        shutil.rmtree(proj_dir, ignore_errors=True)
-        return jsonify({"error": str(e)}), 500
-
-
-def own_project(pid):
+def own_project_full(pid):
     u = current_user()
     p = get_db().execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
     if not p:
@@ -2364,175 +2170,128 @@ def own_project(pid):
         abort(403)
     return p
 
+def admin_required_web(f):
+    @wraps(f)
+    def w(*a, **k):
+        uid = session.get("user_id")
+        if not uid:
+            return redirect("/login")
+        u = get_db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        if not u or not u["is_admin"]:
+            return ("<html><body style='background:#05050B;color:#fff;font-family:sans-serif;padding:40px;text-align:center'>"
+                    "<h1>403 Admin Only</h1><a style='color:#00D9FF' href='/'>Home</a></body></html>"), 403
+        return f(*a, **k)
+    return w
 
-@app.route("/project/<int:pid>")
-@login_required
-def page_project(pid):
-    p = own_project(pid)
-    u = current_user()
-    db = get_db()
-    pkgs = db.execute("SELECT * FROM project_packages WHERE project_id=?", (pid,)).fetchall()
-    envs = db.execute("SELECT * FROM env_vars WHERE project_id=?", (pid,)).fetchall()
-    files = sorted([
-        str(x.relative_to(p["directory"]))
-        for x in Path(p["directory"]).rglob("*")
-        if x.is_file() and "__pycache__" not in x.parts
-    ])
-    st_info = manager.stats(pid)
-    alive = st_info["alive"]
-    appr = p["approval_status"] or "pending"
-    can_run = (appr == "approved" and is_user_plan_active(u))
-    file_rows = "".join(
-        f'<tr><td class="mono">{esc(f)}</td>'
-        f'<td><button class="btn sm ghost" onclick="editFile(\'{esc(f)}\')">✏️ Edit</button></td></tr>'
-        for f in files[:200]
-    )
-    pkg_rows = "".join(
-        f'<tr><td class="mono">{esc(r["package"])}</td><td>{"✅" if r["installed"] else "⏳"}</td></tr>'
-        for r in pkgs
-    )
-    env_rows = "".join(
-        f'<tr><td class="mono">{esc(r["key"])}</td><td class="mono">••••••</td></tr>'
-        for r in envs
-    )
-    body = f"""<div class="container">
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px">
-          <div>
-            <h2>{esc(p['name'])} <span class="badge {appr}">{appr.upper()}</span> <span class="badge {'running' if alive else 'stopped'}">{'● LIVE' if alive else '● STOPPED'}</span></h2>
-            <div class="muted mono">Entry: {esc(p['entry_point'])} • RAM: {st_info['ram_mb']} MB • CPU: {st_info['cpu']}%</div>
-          </div>
-          <div style="display:flex;gap:6px">
-            <button class="btn sm ok" onclick="act('start')" {'' if (not alive and can_run) else 'disabled'}>▶ Start</button>
-            <button class="btn sm ghost" onclick="act('stop')" {'' if alive else 'disabled'}>⏹ Stop</button>
-            <button class="btn sm ghost" onclick="act('restart')" {'' if can_run else 'disabled'}>🔄 Restart</button>
-          </div>
-        </div>
-      </div>
-      <div class="card">
-        <h3>📁 File Editor & Manager</h3>
-        <table><tr><th>Path</th><th>Action</th></tr>{file_rows}</table>
-        <div id="editor-box" style="display:none;margin-top:14px">
-          <b class="mono" id="ed-title"></b>
-          <textarea id="ed-content" class="code" rows="16" style="margin:8px 0"></textarea>
-          <button class="btn sm ok" onclick="saveFile(true)">💾 Save & Restart Bot</button>
-        </div>
-      </div>
-      <div class="card"><h3>📦 Packages</h3><table><tr><th>Package</th><th>Status</th></tr>{pkg_rows}</table></div>
-      <div class="card"><h3>🔐 Env Vars</h3><table><tr><th>Key</th><th>Value</th></tr>{env_rows}</table></div>
-    </div>"""
-    js = f"""
-    let currentEditPath='';
-    async function act(a){{await api('POST','/api/project/{pid}/'+a);location.reload();}}
-    async function editFile(path){{
-      const d=await api('GET','/api/project/{pid}/file?path='+encodeURIComponent(path));
-      currentEditPath=path;
-      document.getElementById('ed-title').textContent='Editing: '+path;
-      document.getElementById('ed-content').value=d.content;
-      document.getElementById('editor-box').style.display='block';
-    }}
-    async function saveFile(restart){{
-      await api('PUT','/api/project/{pid}/file',{{path:currentEditPath,content:document.getElementById('ed-content').value}});
-      toast('Saved!');
-      if(restart) await act('restart');
-    }}"""
-    return page(p["name"], body, user=u, extra_js=js)
+@app.route("/api/project/<int:pid>/download")
+def api_proj_download(pid):
+    if not session.get("user_id"):
+        return jsonify({"error": "unauthorized"}), 401
+    p = own_project_full(pid)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in Path(p["directory"]).rglob("*"):
+            if f.is_file() and "__pycache__" not in f.parts:
+                zf.write(f, f.relative_to(p["directory"]))
+    buf.seek(0)
+    return send_file(buf, mimetype="application/zip", as_attachment=True, download_name=f"{p['name']}.zip")
 
-
-@app.route("/api/project/<int:pid>/start", methods=["POST"])
-@login_required
-def api_start(pid):
+@app.route("/api/project/<int:pid>/file", methods=["DELETE"])
+def api_proj_file_del(pid):
+    if not session.get("user_id"):
+        return jsonify({"error": "unauthorized"}), 401
     require_csrf()
-    p = own_project(pid)
-    u = current_user()
-    if p["approval_status"] != "approved" or not is_user_plan_active(u):
-        return jsonify({"error": "Not approved or plan expired"}), 403
-    db = get_db()
-    envs = {r["key"]: r["value"] for r in db.execute("SELECT key,value FROM env_vars WHERE project_id=?", (pid,))}
-    proc = manager.start(pid, p["directory"], p["entry_point"], envs)
-    db.execute("UPDATE projects SET status='running', pid=?, started_at=? WHERE id=?", (proc.pid, now_iso(), pid))
-    db.commit()
+    p = own_project_full(pid)
+    rel = request.args.get("path", "")
+    base_dir = Path(p["directory"]).resolve()
+    target = (base_dir / rel).resolve()
+    if not str(target).startswith(str(base_dir)):
+        abort(403)
+    if target.is_file():
+        target.unlink()
     return jsonify({"ok": True})
 
-
-@app.route("/api/project/<int:pid>/stop", methods=["POST"])
-@login_required
-def api_stop(pid):
+@app.route("/api/project/<int:pid>/env", methods=["POST"])
+def api_proj_env_add(pid):
+    if not session.get("user_id"):
+        return jsonify({"error": "unauthorized"}), 401
     require_csrf()
-    own_project(pid)
-    manager.stop(pid)
-    db = get_db()
-    db.execute("UPDATE projects SET status='stopped', pid=NULL WHERE id=?", (pid,))
-    db.commit()
-    return jsonify({"ok": True})
-
-
-@app.route("/api/project/<int:pid>/restart", methods=["POST"])
-@login_required
-def api_restart(pid):
-    require_csrf()
-    own_project(pid)
-    manager.stop(pid)
-    time.sleep(0.3)
-    return api_start(pid)
-
-
-def safe_join(base, rel):
-    target = (Path(base) / rel).resolve()
-    if not str(target).startswith(str(Path(base).resolve())):
-        abort(403, "Path traversal")
-    return target
-
-
-@app.route("/api/project/<int:pid>/file")
-@login_required
-def api_file_get(pid):
-    p = own_project(pid)
-    f = safe_join(p["directory"], request.args.get("path", ""))
-    if not f.is_file():
-        abort(404)
-    return jsonify({"content": f.read_text(encoding="utf-8", errors="replace")})
-
-
-@app.route("/api/project/<int:pid>/file", methods=["PUT"])
-@login_required
-def api_file_put(pid):
-    require_csrf()
-    p = own_project(pid)
+    own_project_full(pid)
     d = request.get_json() or {}
-    f = safe_join(p["directory"], d.get("path", ""))
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(d.get("content", ""), encoding="utf-8")
+    k = (d.get("key") or "").strip()
+    v = d.get("value") or ""
+    if not re.match(r"^[A-Z_][A-Z0-9_]{0,63}$", k):
+        return jsonify({"error": "Key must be UPPER_SNAKE"}), 400
+    db = get_db()
+    db.execute("INSERT OR REPLACE INTO env_vars(project_id,key,value) VALUES(?,?,?)", (pid, k, v))
+    db.commit()
     return jsonify({"ok": True})
 
-
-@app.route("/admin")
-@login_required
-@admin_required
-def page_admin():
-    u = current_user()
+@app.route("/admin/users")
+@admin_required_web
+def web_admin_users():
     db = get_db()
-    alive_ids = [pid for pid in list(manager.procs) if manager.is_alive(pid)]
-    rows = ""
-    for pid in alive_ids:
-        p = db.execute("SELECT p.*, u.username FROM projects p JOIN users u ON u.id=p.user_id WHERE p.id=?", (pid,)).fetchone()
-        st = manager.stats(pid)
-        if p:
-            rows += f"<tr><td>#{pid}</td><td>{esc(p['name'])}</td><td>@{esc(p['username'])}</td><td>{st['pid']}</td><td>{st['ram_mb']} MB</td><td>{st['cpu']}%</td><td>{st['uptime']}</td></tr>"
-    body = f"""<div class="container">
-      <h1>👑 Admin System Life & Overview</h1>
-      <div class="card" style="margin-top:16px">
-        <h3>💓 Live Running Bots ({len(alive_ids)})</h3>
-        <table><tr><th>ID</th><th>Bot</th><th>Owner</th><th>PID</th><th>RAM</th><th>CPU</th><th>Uptime</th></tr>
-        {rows or '<tr><td colspan="7" class="muted">No live bots</td></tr>'}</table>
-      </div>
-    </div>"""
-    return page("Admin V5", body, user=u)
+    users = db.execute("SELECT * FROM users ORDER BY id DESC LIMIT 200").fetchall()
+    rows = "".join(
+        f"<tr><td>{r['id']}</td><td>@{esc(r['username'])}</td><td>{r['plan'].upper()}</td>"
+        f"<td>{'ADMIN' if r['is_admin'] else 'USER'}</td><td>{'SUSPENDED' if r['suspended'] else 'ACTIVE'}</td>"
+        f"<td><button onclick='act({r['id']})'>Toggle Susp</button></td></tr>"
+        for r in users
+    )
+    return (
+        "<html><body style='background:#05050B;color:#fff;font-family:sans-serif;padding:24px'>"
+        f"<meta name='csrf' content='{csrf()}'>"
+        "<h2>Admin Users</h2><a style='color:#00D9FF' href='/admin'>Back to Admin</a>"
+        "<table border=1 cellpadding=8 cellspacing=0 style='margin-top:14px;width:100%;border-color:#333'>"
+        f"<tr><th>ID</th><th>User</th><th>Plan</th><th>Role</th><th>Status</th><th>Action</th></tr>{rows}</table>"
+        "<script>async function act(id){await fetch('/api/admin/user/'+id+'/suspend',{method:'POST',headers:{'X-CSRF-Token':document.querySelector('meta[name=csrf]').content}});location.reload();}</script>"
+        "</body></html>"
+    )
 
+@app.route("/api/admin/user/<int:uid>/suspend", methods=["POST"])
+@admin_required_web
+def api_web_susp_user(uid):
+    require_csrf()
+    db = get_db()
+    row = db.execute("SELECT suspended, telegram_id FROM users WHERE id=?", (uid,)).fetchone()
+    if not row:
+        return jsonify({"error": "not found"}), 404
+    if OWNER_ID and str(row["telegram_id"]) == OWNER_ID:
+        return jsonify({"error": "cannot suspend super admin"}), 403
+    new_v = 0 if row["suspended"] else 1
+    db.execute("UPDATE users SET suspended=? WHERE id=?", (new_v, uid))
+    db.commit()
+    return jsonify({"ok": True})
+
+@app.route("/admin/backups")
+@admin_required_web
+def web_admin_backups():
+    files = sorted(BACKUPS_DIR.glob("full_backup_*.zip"), key=lambda x: x.stat().st_mtime, reverse=True)
+    rows = "".join(
+        f"<tr><td>{esc(f.name)}</td><td>{f.stat().st_size/1024:.1f} KB</td>"
+        f"<td><a style='color:#00D9FF' href='/api/admin/backup/dl/{esc(f.name)}'>Download</a></td></tr>"
+        for f in files
+    )
+    return (
+        "<html><body style='background:#05050B;color:#fff;font-family:sans-serif;padding:24px'>"
+        "<h2>Backups</h2><a style='color:#00D9FF' href='/admin'>Back to Admin</a>"
+        "<table border=1 cellpadding=8 cellspacing=0 style='margin-top:14px;width:100%;border-color:#333'>"
+        f"<tr><th>File</th><th>Size</th><th>Download</th></tr>{rows or '<tr><td colspan=3>No backups</td></tr>'}</table>"
+        "</body></html>"
+    )
+
+@app.route("/api/admin/backup/dl/<fname>")
+@admin_required_web
+def api_web_backup_dl(fname):
+    base_dir = BACKUPS_DIR.resolve()
+    target = (base_dir / fname).resolve()
+    if not str(target).startswith(str(base_dir)) or not target.is_file():
+        abort(404)
+    return send_file(target, as_attachment=True)
 
 @app.route("/health")
 def health():
-    return jsonify({"ok": True, "version": "5.0", "live_bots": sum(1 for p in list(manager.procs) if manager.is_alive(p))})
+    return jsonify({"ok": True, "version": "6.0", "live_bots": sum(1 for p in list(manager.procs) if manager.is_alive(p))})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2568,6 +2327,14 @@ def background_maintenance_loop():
                                 f"Your <b>{u['plan'].upper()}</b> plan expires in <b>{d_left} days</b>. Renew now in <b>SUBSCRIPTION</b>!"
                             )
 
+            try:
+                ram_lim = float(get_setting("bot_ram_limit_mb", "512") or 512)
+                for pid in list(manager.procs):
+                    if manager.is_alive(pid):
+                        manager.check_ram_guard(pid, ram_lim)
+            except Exception:
+                pass
+
             today = now_ist.strftime("%Y-%m-%d")
             if today != last_backup_day:
                 zpath = create_full_backup_zip()
@@ -2586,7 +2353,7 @@ def bootstrap():
     threading.Thread(target=background_maintenance_loop, daemon=True).start()
     start_telegram_bot()
     print("=" * 60)
-    print("  ⚡ PK PYTHON CLOUD HOST V5 — COMPLETE EDITION")
+    print("  ⚡ PK PYTHON HOSTING 24/7 — V6 EXPRESS EDITION")
     print(f"  Owner: @{OWNER_USER} | Port: {PORT}")
     print("=" * 60)
 
